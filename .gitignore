@@ -4,3 +4,9 @@ node_modules/
 .npmrc
 .npmrc.local
 *.tgz
+
+.idea/
+.obsidian/
+
+# openlore analysis artifacts
+.openlore/
