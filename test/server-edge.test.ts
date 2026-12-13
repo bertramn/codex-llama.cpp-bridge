@@ -109,7 +109,7 @@ describe('configuration validation', () => {
     await expect(loadConfig()).resolves.toEqual({
       listen: { host: '127.0.0.1', port: 10901 },
       maxRequestBodyBytes: 16777216,
-      upstream: { baseUrl: 'http://qwen.local:5656/v1' },
+      upstream: { baseUrl: 'http://127.0.0.1:5656/v1' },
     });
 
     const directory = await mkdtemp(path.join(tmpdir(), 'codex-llama-config-'));

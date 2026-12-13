@@ -15,7 +15,7 @@ const HELP = `Usage:
 
 If config.json is omitted, CODEX_LLAMA_CPP_BRIDGE_CONFIG is used. Without
 either, the bridge listens on 127.0.0.1:10901 and forwards to
-http://qwen.local:5656/v1.`;
+http://127.0.0.1:5656/v1.`;
 
 function packageRoot(): URL {
   return new URL('../', import.meta.url);
@@ -35,21 +35,22 @@ async function initializeExamples(directory: string): Promise<void> {
   await mkdir(destination, { recursive: true });
   const examples = [
     ['bridge.config.json', 'bridge.config.json'],
-    ['codex.config.toml', 'codex.config.toml'],
+    ['llama-cpp.config.toml', 'codex.config.toml'],
+    ['models.json', 'models.json'],
+    ['models.ini', 'models.ini'],
   ] as const;
   const created: string[] = [];
   try {
     for (const [source, target] of examples) {
       const targetPath = path.join(destination, target);
-      await copyFile(new URL(`examples/${source}`, packageRoot()), targetPath, constants.COPYFILE_EXCL);
+      await copyFile(new URL(`examples/llama.cpp/${source}`, packageRoot()), targetPath, constants.COPYFILE_EXCL);
       created.push(targetPath);
     }
   } catch (error) {
     await Promise.all(created.map((target) => unlink(target)));
     throw error;
   }
-  console.log(`Created ${path.join(destination, 'bridge.config.json')}`);
-  console.log(`Created ${path.join(destination, 'codex.config.toml')}`);
+  for (const target of created) console.log(`Created ${target}`);
 }
 
 export async function runCli(args: readonly string[]): Promise<Server | undefined> {

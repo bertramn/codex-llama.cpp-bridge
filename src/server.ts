@@ -20,7 +20,7 @@ const DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CONFIG: BridgeConfig = {
   listen: { host: '127.0.0.1', port: 10901 },
   maxRequestBodyBytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
-  upstream: { baseUrl: 'http://qwen.local:5656/v1' },
+  upstream: { baseUrl: 'http://127.0.0.1:5656/v1' },
 };
 
 function isJsonObject(value: unknown): value is JsonObject {

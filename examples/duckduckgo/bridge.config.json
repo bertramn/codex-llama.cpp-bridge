@@ -1,0 +1,11 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 10901
+  },
+  "upstream": "http://127.0.0.1:5656/v1",
+  "webSearchTool": {
+    "namespace": "mcp__ddg_search",
+    "tool": "search"
+  }
+}

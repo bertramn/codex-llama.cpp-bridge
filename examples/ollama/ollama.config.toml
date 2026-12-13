@@ -1,0 +1,13 @@
+model = "gemma4:31b-mlx"
+model_provider = "local_ollama"
+model_catalog_json = "local-inference/ollama/models.json"
+web_search = "disabled"
+
+[model_providers.local_ollama]
+name = "Local Ollama"
+base_url = "http://127.0.0.1:11434/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"

@@ -1,0 +1,26 @@
+model = "ggml-org/Qwen4-35B-A3B-GGUF:Q8_0"
+model_provider = "llama_cpp_bridge"
+model_catalog_json = "local-inference/llama.cpp/models.json"
+web_search = "live"
+
+[model_providers.llama_cpp_bridge]
+name = "llama.cpp through codex-llama.cpp-bridge"
+base_url = "http://127.0.0.1:10901/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+[mcp_servers.exa]
+url = "https://mcp.exa.ai/mcp"
+required = true
+
+# When disabling an MCP server inherited from config.toml, use its actual
+# server name and copy its command or URL into this profile. Codex validates
+# the profile on its own when saving settings such as /model.
+#
+# [mcp_servers.inherited_stdio]
+# command = "/path/to/mcp-server"
+# enabled = false
+#
+# [mcp_servers.inherited_http]
+# url = "https://mcp.example.com/mcp"
+# enabled = false

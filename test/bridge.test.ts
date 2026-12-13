@@ -157,7 +157,19 @@ describe('native Responses bridge', () => {
         upstream: 'http://127.0.0.1:5656/v1',
       });
       expect(await import('node:fs/promises').then(({ readFile }) => readFile(join(dir, 'codex.config.toml'), 'utf8'))).toContain(
-        'wire_api = "responses"',
+        'model_catalog_json = "local-inference/llama.cpp/models.json"',
+      );
+      expect(JSON.parse(await import('node:fs/promises').then(({ readFile }) => readFile(join(dir, 'models.json'), 'utf8')))).toMatchObject(
+        {
+          models: [
+            { slug: 'ggml-org/Qwen4-35B-A3B-GGUF:Q8_0', context_window: 200_192 },
+            { slug: 'google/gemma-4-E2B-it-qat-q4_0-gguf:Q4_0', context_window: 90_112 },
+            { slug: 'google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0', context_window: 200_192 },
+          ],
+        },
+      );
+      expect(await import('node:fs/promises').then(({ readFile }) => readFile(join(dir, 'models.ini'), 'utf8'))).toContain(
+        '[google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0]',
       );
       await expect(runCli(['--init', dir])).rejects.toMatchObject({ code: 'EEXIST' });
     } finally {

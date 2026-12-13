@@ -125,7 +125,6 @@ async function fixture(
     expect(errors, 'Local E2E fixture errors').toEqual([]);
   });
   await Promise.all([mkdir(home), mkdir(workspace)]);
-  await writeFile(path.join(home, 'config.toml'), await readFile(new URL('../../examples/codex.config.toml', import.meta.url)));
   const modelCatalog = path.join(root, 'models.json');
   await writeFile(
     modelCatalog,
@@ -255,9 +254,14 @@ async function fixture(
   const run = async (overrides: string[] = []): Promise<CodexResult> => {
     const config = [
       'model="qwen"',
+      'model_provider="llama_cpp_bridge"',
+      'web_search="disabled"',
       `model_catalog_json=${JSON.stringify(modelCatalog)}`,
       'approval_policy="never"',
+      'model_providers.llama_cpp_bridge.name="Local fixture bridge"',
       `model_providers.llama_cpp_bridge.base_url=${JSON.stringify(baseUrl)}`,
+      'model_providers.llama_cpp_bridge.wire_api="responses"',
+      'model_providers.llama_cpp_bridge.requires_openai_auth=false',
       'model_providers.llama_cpp_bridge.request_max_retries=0',
       'model_providers.llama_cpp_bridge.stream_max_retries=0',
       `mcp_servers.search.url=${JSON.stringify(new URL('/mcp/search', baseUrl).href)}`,
@@ -381,7 +385,7 @@ describe('real Codex CLI through the built bridge', () => {
     expect(JSON.stringify(inputItems(context.requests[1]))).toContain('Before after.');
   });
 
-  it('preserves multiple assistant messages with the shipped Codex config', async () => {
+  it('preserves multiple assistant messages in a Codex session', async () => {
     const context = await fixture((_body, res, turn) => {
       respond(res, [message('first-message'), message('second-message')], turn);
     });
@@ -544,7 +548,7 @@ describe('real Codex CLI through the built bridge', () => {
     const context = await fixture(() => {
       throw new Error('An unavailable search target must not reach upstream');
     });
-    const result = await context.run(['mcp_servers.search.enabled=false']);
+    const result = await context.run(['web_search="live"', 'mcp_servers.search.enabled=false']);
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toContain('Hosted web search requires a webSearchTool mapping');
     expect(context.requests).toHaveLength(0);

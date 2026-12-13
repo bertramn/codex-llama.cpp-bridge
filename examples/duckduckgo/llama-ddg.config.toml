@@ -1,0 +1,16 @@
+# Save as ~/.codex/llama-ddg.config.toml and select with codex --profile llama-ddg.
+model = "[model-id]"
+model_provider = "llama_cpp_bridge"
+web_search = "live"
+
+[model_providers.llama_cpp_bridge]
+name = "llama.cpp through codex-llama.cpp-bridge"
+base_url = "http://127.0.0.1:10901/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+[mcp_servers.ddg-search]
+command = "uvx"
+args = ["--with", "duckduckgo-mcp-server[browser]", "duckduckgo-mcp-server"]
+startup_timeout_sec = 60
+tool_timeout_sec = 60
