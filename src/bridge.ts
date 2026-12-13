@@ -130,7 +130,7 @@ export function prepareResponsesRequest(
   const upstreamRequest = clientMetadata ? { ...request, client_metadata: clientMetadata } : request;
   if (!history) {
     const { responseTools, registry, webSearchToolName } = transformResponsesTools(request.tools ?? [], options);
-    return { upstreamBody: responsesRequestForUpstream(upstreamRequest, responseTools, stream, registry, webSearchToolName), registry };
+    return { ...prepareOrdinaryRequest(upstreamRequest, responseTools, stream, registry, webSearchToolName), registry };
   }
   const { input, includeTools, responseTools, registry, webSearchToolName, resultAliases } = history;
   const choice = toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName);
@@ -154,9 +154,27 @@ export function responsesRequestForUpstream(
   registry: ToolRegistry = new Map(),
   webSearchToolName?: string,
 ): ResponsesRequest {
+  return prepareOrdinaryRequest(request, responseTools, stream, registry, webSearchToolName).upstreamBody;
+}
+
+function prepareOrdinaryRequest(
+  request: ResponsesRequest,
+  responseTools: ResponsesTool[],
+  stream: boolean,
+  registry: ToolRegistry,
+  webSearchToolName?: string,
+): { upstreamBody: ResponsesRequest; callableAliases?: ReadonlySet<string> } {
   const choice = toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName);
   const upstreamInput = responsesInputForUpstream(request.input);
-  return upstreamRequestBody(request, upstreamInput, stream, request.tools ? responseTools : undefined, choice);
+  if (typeof choice === 'object' && choice.type === 'function') {
+    const extraParams = request.extra_params;
+    if (isJsonObject(extraParams) && (Object.hasOwn(extraParams, 'tools') || Object.hasOwn(extraParams, 'tool_choice'))) {
+      throw new ResponsesRequestError('extra_params cannot override tools or tool_choice on a forced tool request');
+    }
+    const { tools, mode } = selectUpstreamTools(responseTools, choice);
+    return { upstreamBody: upstreamRequestBody(request, upstreamInput, stream, tools, mode), callableAliases: new Set([choice.name]) };
+  }
+  return { upstreamBody: upstreamRequestBody(request, upstreamInput, stream, request.tools ? responseTools : undefined, choice) };
 }
 
 function upstreamRequestBody(

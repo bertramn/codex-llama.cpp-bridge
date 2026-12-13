@@ -33,10 +33,13 @@ approval, and execution. The bridge translates requests and responses. llama.cpp
 }
 ```
 
-When rebuilding tools, lower a forced choice to one function with `required` and `allowed_tools` to its exact subset and
-mode. Mode `none` permits no calls. Reject `extra_params.tools` and `extra_params.tool_choice`. Check new calls against the
-restricted list before emitting them. Invalid upstream calls return HTTP 502 for JSON or `response.failed` and an upstream
-abort for SSE. [Selector parser](https://github.com/ggml-org/llama.cpp/blob/1579b0254/common/chat.cpp#L339-L384)
+For a forced choice, send only the resolved function with `tool_choice: "required"` on ordinary requests and requests
+that rebuild tools from history. When rebuilding tools, lower `allowed_tools` to its exact subset and mode. Mode `none`
+permits no calls. For forced choices and rebuilt tool lists, reject
+`extra_params.tools` and `extra_params.tool_choice`. Check new calls against the restricted list before emitting them.
+Invalid upstream calls return HTTP 502 for JSON or `response.failed` and an upstream abort for SSE.
+[Issue #3](https://github.com/bertramn/codex-llama.cpp-bridge/issues/3)
+· [Selector parser](https://github.com/ggml-org/llama.cpp/blob/1579b0254/common/chat.cpp#L339-L384)
 · [Override order](https://github.com/ggml-org/llama.cpp/blob/1579b0254/tools/server/server-chat.cpp#L342-L349).
 
 ### Streaming and Relay

@@ -188,9 +188,10 @@ describe('tool transformation boundaries', () => {
     expect(responsesInputForUpstream(mapped)).toEqual(output);
     const expectedChoices = output.map(({ name }) => ({ type: 'function', name }));
     for (const [index, choice] of choices.entries()) {
-      expect(responsesRequestForUpstream({ model: 'qwen', tool_choice: choice }, responseTools, false, registry).tool_choice).toEqual(
-        expectedChoices[index],
-      );
+      expect(responsesRequestForUpstream({ model: 'qwen', tool_choice: choice }, responseTools, false, registry)).toMatchObject({
+        tool_choice: 'required',
+        tools: [responseTools[index]],
+      });
     }
     for (const mode of ['auto', 'required']) {
       expect(
@@ -232,9 +233,8 @@ describe('tool transformation boundaries', () => {
     expect(responseTools[0]).toMatchObject({ type: 'function', name: webSearchToolName, parameters: searchTool.parameters });
     for (const type of ['web_search', 'web_search_preview']) {
       expect(
-        responsesRequestForUpstream({ model: 'qwen', tools, tool_choice: { type } }, responseTools, false, registry, webSearchToolName)
-          .tool_choice,
-      ).toEqual({ type: 'function', name: webSearchToolName });
+        responsesRequestForUpstream({ model: 'qwen', tools, tool_choice: { type } }, responseTools, false, registry, webSearchToolName),
+      ).toMatchObject({ tool_choice: 'required', tools: responseTools });
       expect(
         responsesRequestForUpstream(
           { model: 'qwen', tools, tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type }] } },
@@ -379,16 +379,16 @@ describe('tool transformation boundaries', () => {
         responseTools,
         false,
         registry,
-      ).tool_choice,
-    ).toEqual({ type: 'function', name: 'read_file' });
+      ),
+    ).toMatchObject({ tool_choice: 'required', tools: [{ type: 'function', name: 'read_file' }] });
     expect(
       responsesRequestForUpstream(
         { model: 'qwen', tools, tool_choice: { type: 'custom', name: 'apply.patch' } },
         responseTools,
         false,
         registry,
-      ).tool_choice,
-    ).toEqual({ type: 'function', name: 'apply_patch' });
+      ),
+    ).toMatchObject({ tool_choice: 'required', tools: [{ type: 'function', name: 'apply_patch' }] });
     expect(
       responsesRequestForUpstream(
         {
@@ -399,8 +399,8 @@ describe('tool transformation boundaries', () => {
         responseTools,
         false,
         registry,
-      ).tool_choice,
-    ).toEqual({ type: 'function', name: 'mcp_time__get_current' });
+      ),
+    ).toMatchObject({ tool_choice: 'required', tools: [{ type: 'function', name: 'mcp_time__get_current' }] });
   });
 
   it.each(['auto', 'required'])('translates every allowed tool in %s mode', (mode) => {

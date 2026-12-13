@@ -10,6 +10,9 @@ Codex sends model requests through the bridge to llama.cpp and executes tools in
 - OpenAI Codex CLI.
 - A llama.cpp server whose native `/v1/responses` endpoint supports ordinary function tools.
 
+The bridge accepts standard named function choices and sends llama.cpp only the selected function with `tool_choice: "required"`.
+See the [named function smoke test](MANUAL_TEST_PROMPTS.md#named-function-choice-with-live-llamacpp).
+
 ## Local Inference
 
 Install the bridge and generate the llama.cpp setup in an empty directory.

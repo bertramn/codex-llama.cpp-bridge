@@ -256,6 +256,8 @@ describe('additional tools over HTTP', () => {
     { stream: false, terminalOnly: true, forbiddenBy: 'allowed_tools' },
     { stream: true, terminalOnly: false, forbiddenBy: 'allowed_tools' },
     { stream: true, terminalOnly: true, forbiddenBy: 'none' },
+    { stream: false, terminalOnly: true, forbiddenBy: 'named' },
+    { stream: true, terminalOnly: false, forbiddenBy: 'named' },
   ])(
     'rejects an upstream call forbidden by $forbiddenBy (stream=$stream, terminalOnly=$terminalOnly)',
     async ({ stream, terminalOnly, forbiddenBy }) => {
@@ -271,14 +273,20 @@ describe('additional tools over HTTP', () => {
             ])
           : Response.json(response);
       });
-      const choice =
-        forbiddenBy === 'none'
-          ? 'none'
-          : { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'custom', namespace: 'editor', name: 'apply_patch' }] };
-      const body = { model: 'qwen', stream, input: [envelope], tools: [{ name: 'status' }], tool_choice: choice };
+      const body =
+        forbiddenBy === 'named'
+          ? { tools: [{ name: 'status' }, { name: 'usage_probe' }], tool_choice: { type: 'function', name: 'usage_probe' } }
+          : {
+              input: [envelope],
+              tools: [{ name: 'status' }],
+              tool_choice:
+                forbiddenBy === 'none'
+                  ? 'none'
+                  : { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'custom', namespace: 'editor', name: 'apply_patch' }] },
+            };
 
       await withBridge(bridgeConfig(), async (port) => {
-        const result = await request(port, 'POST', '/v1/responses', JSON.stringify(body));
+        const result = await request(port, 'POST', '/v1/responses', JSON.stringify({ model: 'qwen', stream, ...body }));
         if (stream) {
           expect(sseEvents(result.text).map(({ type }) => type)).toEqual(['response.failed']);
           expect(signal?.aborted).toBe(true);
@@ -1327,6 +1335,61 @@ describe('HTTP and upstream boundaries', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('forces the named Responses function with other tools declared (stream=%s)', async (stream) => {
+    const selected = {
+      type: 'function',
+      name: 'usage_probe',
+      parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+    };
+    const call = {
+      type: 'function_call',
+      id: 'item_probe',
+      call_id: 'call_probe',
+      name: selected.name,
+      arguments: '{"value":"OK"}',
+      status: 'completed',
+    };
+    mockFetch((_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected a JSON request body');
+      expect(JSON.parse(init.body) as unknown).toMatchObject({
+        stream,
+        tools: [selected],
+        tool_choice: 'required',
+        extra_params: { seed: 3 },
+      });
+      const response = { status: 'completed', output: [call] };
+      return stream
+        ? sse([
+            { type: 'response.output_item.added', output_index: 0, item: { ...call, arguments: '' } },
+            { type: 'response.output_item.done', output_index: 0, item: call },
+            { type: 'response.completed', response },
+          ])
+        : Response.json(response);
+    });
+
+    await withBridge(bridgeConfig(), async (port) => {
+      const body = {
+        model: 'qwen',
+        input: 'Call usage_probe with value OK.',
+        stream,
+        tools: [{ type: 'function', name: 'decoy' }, selected],
+        tool_choice: { type: 'function', name: selected.name },
+      };
+      const result = await request(port, 'POST', '/v1/responses', JSON.stringify({ ...body, extra_params: { seed: 3 } }));
+      expect(result.status).toBe(200);
+      const response: unknown = stream ? sseEvents(result.text).at(-1)?.response : JSON.parse(result.text);
+      expect(response).toMatchObject({ status: 'completed', output: [call] });
+      if (stream) expect(sseEvents(result.text).find(({ type }) => type === 'response.output_item.done')?.item).toEqual(call);
+
+      for (const extra_params of [{ tools: body.tools }, { tool_choice: 'auto' }]) {
+        const rejected = await request(port, 'POST', '/v1/responses', JSON.stringify({ ...body, extra_params }));
+        expect(rejected.status).toBe(400);
+        expect(rejected.text).toContain('extra_params cannot override tools or tool_choice');
+      }
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('strips hop-by-hop fields in both relay directions without dropping MCP session headers', async () => {
     let calls = 0;
     const upstream = http.createServer((req, res) => {
@@ -1468,7 +1531,7 @@ describe('HTTP and upstream boundaries', () => {
       });
       turn += 1;
       if (turn === 1) {
-        expect(body).toMatchObject({ tool_choice: { type: 'function', name: 'editor__apply_patch' } });
+        expect(body).toMatchObject({ tool_choice: 'required' });
       } else {
         expect(body).toMatchObject({
           input: [call, { type: 'function_call_output', call_id: 'patch_call', output: 'created custom.txt' }],

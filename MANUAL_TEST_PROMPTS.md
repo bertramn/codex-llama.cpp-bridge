@@ -66,6 +66,35 @@ Search the web for one fact about Qwen models, then use that result to answer wi
 
 Expected: Codex executes the first tool call, sends the result back through the bridge as Responses tool history, and the next upstream request can produce final text instead of looping on tool calls.
 
+## Named Function Choice With Live llama.cpp
+
+Replace `[model-id]` with the ID of a model served by llama.cpp that supports function calls. Send the body to the bridge's
+`/v1/responses` endpoint.
+
+```json
+{
+  "model": "[model-id]",
+  "input": "Call decoy_probe with value OK.",
+  "stream": false,
+  "tools": [
+    { "type": "function", "name": "decoy_probe" },
+    {
+      "type": "function",
+      "name": "usage_probe",
+      "parameters": {
+        "type": "object",
+        "properties": { "value": { "type": "string" } },
+        "required": ["value"]
+      }
+    }
+  ],
+  "tool_choice": { "type": "function", "name": "usage_probe" }
+}
+```
+
+Expect HTTP 200 and a `function_call` for `usage_probe`. Repeat with `"stream": true` and check the call in
+`response.output_item.done` and the terminal `response.completed` snapshot.
+
 ## Additional Tools With Live llama.cpp
 
 Use Codex `0.177.3` and llama.cpp `1.1.1`, build `12977` (`1579b0254`), serving `ggml-org/Qwen4-35B-A3B-GGUF:Q8_0`.
