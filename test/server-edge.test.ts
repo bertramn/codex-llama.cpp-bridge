@@ -123,6 +123,32 @@ describe('additional tools over HTTP', () => {
     content: [{ type: 'input_text', text: `The following tools are no longer available. Do not call them:\n- ${name}` }],
   });
 
+  it.each([false, true])('rejects conflicting namespace descriptions in one envelope (stream=%s)', async (stream) => {
+    mockFetch(() => Response.json({ status: 'completed', output: [] }));
+    const namespace = { type: 'namespace', name: 'editor', tools: [{ type: 'function', name: 'find' }] };
+    const body = {
+      model: 'fixture',
+      stream,
+      input: [
+        {
+          ...envelope,
+          tools: [
+            { ...namespace, description: 'First.' },
+            { ...namespace, description: 'Second.' },
+          ],
+        },
+      ],
+    };
+
+    await withBridge(bridgeConfig(), async (port) => {
+      const result = await request(port, 'POST', '/v1/responses', JSON.stringify(body));
+      expect(result.status).toBe(400);
+      expect(result.headers['content-type']).toContain('application/json');
+      expect(JSON.parse(result.text) as unknown).toMatchObject({ error: { message: 'Conflicting namespace descriptions: editor' } });
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([false, true])('rejects invalid envelopes, notices, and continuations before upstream (stream=%s)', async (stream) => {
     mockFetch(() => Response.json({ status: 'completed', output: [] }));
     const invalidBodies: JsonObject[] = [
