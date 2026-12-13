@@ -75,7 +75,14 @@ Match notices before sanitizing names.
 | Function or custom declaration | Missing or false `defer_loading` makes it callable. True defers it, including an active tool. Other values receive HTTP 400. |
 | Repeated declaration | Compare with defaults and ignore object key order. Compare deferral and namespace descriptions separately. Latest envelope wins. Reject conflicting duplicates in one envelope, conflicting active top-level and envelope definitions, or type changes across declarations or replay, even after withdrawal. |
 | Withdrawal | Match pinned headings in a developer message with one `input_text` part. Accept a namespace or tool section, or both in that order with a blank line between them. Each `- ` entry names a namespace, standalone tool, or `namespace.member`. Ignore unknown names. Reject malformed entries and ambiguous matches. |
-| Namespace description | Omission retains it. Empty text or namespace withdrawal clears it. Apply pinned update and clear notices per developer `input_text` part, including multipart messages. The latest description applies to active members. |
+| Namespace description | Apply pinned update and clear notices per developer `input_text` part, including multipart messages. Process descriptions in history order under the original namespace name. |
+
+A description notice can set or clear the description before the first member is declared or after the whole namespace
+is withdrawn. Notices leave tool availability unchanged. When a later declaration omits the namespace description, its
+members inherit the stored description. An explicit description replaces it, and an empty description clears it.
+A whole-namespace withdrawal clears any description recorded before it, including one set while no member was active.
+The current description applies to all active members.
+[Issue #5](https://github.com/bertramn/codex-llama.cpp-bridge/issues/5).
 
 Consume the envelopes and preserve the remaining history, including notices and changes to tools inside `functions.exec`.
 Apply [tool restrictions](#tools-and-history) and send `tools: []` when translation leaves the list empty. Tool lists and name maps

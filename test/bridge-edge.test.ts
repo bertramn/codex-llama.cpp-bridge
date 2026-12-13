@@ -623,6 +623,45 @@ describe('additional tool request translation', () => {
     expect(cleared.input).toEqual([update, clear]);
   });
 
+  describe('namespace description notices without active members', () => {
+    const editor: ResponsesTool = {
+      type: 'namespace',
+      name: 'editor',
+      tools: [{ name: 'find', description: 'Find text.' }],
+    };
+    const update = developerNotice('Updated instructions for the editor namespace:\nRead-only tools.');
+    const clear = developerNotice('The editor namespace no longer has additional instructions.');
+    const withdrawal = developerNotice(`${withdrawNamespace}\n- editor`);
+
+    it.each([false, true])('inherits the notice or uses the explicit declaration (after withdrawal=%s)', async (withdrawn) => {
+      const input = withdrawn ? [envelope(editor), withdrawal, update] : [update];
+      const inactive = await translatedRequest({ model: 'qwen', input });
+      if (withdrawn) {
+        expect(inactive.tools).toEqual([]);
+      } else {
+        expect(inactive).not.toHaveProperty('tools');
+      }
+
+      const inherited = await translatedRequest({ model: 'qwen', input: [...input, envelope(editor)] });
+      expect(inherited.tools).toMatchObject([{ name: 'editor__find', description: 'Read-only tools.\n\nFind text.' }]);
+
+      const explicit = await translatedRequest({
+        model: 'qwen',
+        input: [...input, envelope({ ...editor, description: 'Editor instructions.' })],
+      });
+      expect(explicit.tools).toMatchObject([{ name: 'editor__find', description: 'Editor instructions.\n\nFind text.' }]);
+    });
+
+    it.each([
+      { label: 'whole-namespace withdrawal after an active update', input: [envelope(editor), update, withdrawal] },
+      { label: 'whole-namespace withdrawal before the first declaration', input: [update, withdrawal] },
+      { label: 'clear notice after withdrawal and a pending update', input: [envelope(editor), withdrawal, update, clear] },
+    ])('clears recorded instructions on $label', async ({ input }) => {
+      const result = await translatedRequest({ model: 'qwen', input: [...input, envelope(editor)] });
+      expect(result.tools).toMatchObject([{ name: 'editor__find', description: 'Find text.' }]);
+    });
+  });
+
   it('restricts the exact callable aliases and supports the existing hosted search mapping', async () => {
     const base = {
       model: 'qwen',

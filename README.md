@@ -124,6 +124,7 @@ Use a separate profile and model catalog to enable incremental tool declarations
 3. Configure your direct MCP tools and start a fresh Codex session.
 
 The bridge reads `additional_tools` declarations and Codex’s default tool notices from the full request history.
+A namespace description notice can supply instructions for a later declaration without making any tools callable.
 See the [request contract](DESIGN.md#additional-tools) and [live smoke test](MANUAL_TEST_PROMPTS.md#additional-tools-with-live-llamacpp).
 
 #### Tool Discovery
