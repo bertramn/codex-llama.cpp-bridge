@@ -3,12 +3,46 @@ import {
   completeResponses,
   mapUpstreamOutput,
   mapUpstreamResponse,
+  ResponsesRequestError,
   responsesInputForUpstream,
   responsesRequestForUpstream,
   sanitizeToolName,
   transformResponsesTools,
 } from '../src/bridge.js';
-import type { ResponsesRequest, ResponsesResponse, ResponsesTool } from '../src/types.js';
+import type { BridgeConfig, JsonObject, ResponsesRequest, ResponsesResponse, ResponsesTool } from '../src/types.js';
+
+const config: BridgeConfig = { listen: { host: '127.0.0.1', port: 0 }, upstream: { baseUrl: 'http://llama.invalid/v1' } };
+
+function envelope(...tools: ResponsesTool[]): JsonObject {
+  return { type: 'additional_tools', role: 'developer', tools };
+}
+
+function developerNotice(...parts: string[]): JsonObject {
+  return { type: 'message', role: 'developer', content: parts.map((text) => ({ type: 'input_text', text })) };
+}
+
+async function translatedRequest(request: ResponsesRequest, options: Partial<BridgeConfig> = {}): Promise<ResponsesRequest> {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ status: 'completed', output: [] }));
+  try {
+    await completeResponses(request, { ...config, ...options });
+    expect(fetch).toHaveBeenCalledOnce();
+    const body = fetch.mock.calls[0]?.[1]?.body;
+    if (typeof body !== 'string') throw new Error('Expected a JSON request body');
+    return JSON.parse(body) as ResponsesRequest;
+  } finally {
+    fetch.mockRestore();
+  }
+}
+
+async function expectRejected(request: ResponsesRequest, options: Partial<BridgeConfig> = {}): Promise<void> {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ status: 'completed', output: [] }));
+  try {
+    await expect(completeResponses(request, { ...config, ...options })).rejects.toBeInstanceOf(ResponsesRequestError);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+}
 
 describe('tool transformation boundaries', () => {
   it('sanitizes primitive names and falls back for unsupported values', () => {
@@ -446,5 +480,193 @@ describe('tool transformation boundaries', () => {
     ).rejects.toThrow(message);
     expect(fetch).toHaveBeenCalledOnce();
     fetch.mockRestore();
+  });
+});
+
+describe('additional tool request translation', () => {
+  const read: ResponsesTool = {
+    type: 'function',
+    name: 'read.file',
+    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    strict: false,
+  };
+  const withdrawTool = 'The following tools are no longer available. Do not call them:';
+  const withdrawNamespace =
+    'The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:';
+
+  it.each([false, true])('moves envelope tools into the upstream declarations (mixed=%s)', async (mixed) => {
+    const user = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read the fixture.' }] };
+    const developer = developerNotice('Leave existing messages in order.');
+    const result = await translatedRequest({
+      model: 'qwen',
+      ...(mixed ? { tools: [{ name: 'status' }] } : {}),
+      input: [developer, { ...envelope(read), id: 'at_read' }, user],
+      previous_response_id: null,
+    });
+    expect(result.input).toEqual([developer, user]);
+    expect(result.tools?.map(({ name }) => name)).toEqual(mixed ? ['status', 'read_file'] : ['read_file']);
+    expect(result.tools?.at(-1)).toMatchObject({ type: 'function', parameters: read.parameters, strict: false });
+  });
+
+  it.each([{ tools: [] }, { tools: [{ ...read, defer_loading: true }] }])(
+    'sends an explicit empty list after consuming %j',
+    async ({ tools }) => {
+      await expect(translatedRequest({ model: 'qwen', input: [envelope(...tools)] })).resolves.toMatchObject({
+        input: [],
+        tools: [],
+      });
+    },
+  );
+
+  it('keeps tools omitted for a notice-only request with no declarations', async () => {
+    const notice = developerNotice(`${withdrawTool}\n- read.file`);
+    const result = await translatedRequest({ model: 'qwen', input: [notice] });
+    expect(result.input).toEqual([notice]);
+    expect(result).not.toHaveProperty('tools');
+  });
+
+  it('applies disclosure, deferral, combined withdrawal, and reactivation in input order', async () => {
+    const namespace: ResponsesTool = { type: 'namespace', name: 'editor', tools: [{ name: 'find' }] };
+    const notice = developerNotice(`${withdrawNamespace}\n- editor\n\n${withdrawTool}\n- read.file\n- missing`);
+    const input = [
+      envelope(read, namespace, { name: 'status' }),
+      envelope({ ...read, defer_loading: true }),
+      envelope(read),
+      notice,
+      envelope(read),
+    ];
+    const expected = [
+      ['editor__find', 'read_file', 'status'],
+      ['editor__find', 'status'],
+      ['editor__find', 'read_file', 'status'],
+      ['status'],
+      ['read_file', 'status'],
+    ];
+    for (const [index, aliases] of expected.entries()) {
+      const result = await translatedRequest({ model: 'qwen', input: input.slice(0, index + 1) });
+      expect(result.tools?.map(({ name }) => name).sort()).toEqual(aliases);
+      expect(result.input).toEqual(index >= 3 ? [notice] : []);
+    }
+
+    const compacted = await translatedRequest({ model: 'qwen', input: [envelope(namespace)] });
+    expect(compacted.tools?.map(({ name }) => name)).toEqual(['editor__find']);
+  });
+
+  it('coalesces equivalent definitions and applies a later schema', async () => {
+    const equivalent = { ...read, parameters: { required: ['path'], properties: { path: { type: 'string' } }, type: 'object' } };
+    const updated = { ...read, parameters: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'] } };
+    const result = await translatedRequest({ model: 'qwen', input: [envelope(read, equivalent), envelope(updated)] });
+    expect(result.tools).toMatchObject([{ name: 'read_file', parameters: updated.parameters }]);
+  });
+
+  it('allows a later definition to replace a retired top-level declaration', async () => {
+    const updated = { ...read, strict: true };
+    const deferred = envelope({ ...read, defer_loading: true });
+    const removed = developerNotice(`${withdrawTool}\n- read.file`);
+    for (const retired of [deferred, removed]) {
+      const result = await translatedRequest({ model: 'qwen', tools: [read], input: [retired, envelope(updated)] });
+      expect(result.tools).toMatchObject([{ name: 'read_file', strict: true }]);
+    }
+  });
+
+  it('rejects conflicting declarations and aliases shared with replayed calls', async () => {
+    const updated = { ...read, strict: true };
+    const replay = { type: 'function_call', id: 'item_one', call_id: 'call_one', name: 'read.file', arguments: '{}' };
+    const cases: ResponsesRequest[] = [
+      { model: 'qwen', tools: [read], input: [envelope(updated)] },
+      { model: 'qwen', input: [envelope(read, updated)] },
+      {
+        model: 'qwen',
+        input: [envelope(read), developerNotice(`${withdrawTool}\n- read.file`), envelope({ type: 'custom', name: 'read.file' })],
+      },
+      { model: 'qwen', input: [replay, envelope({ name: 'read_file' })] },
+      { model: 'qwen', input: [replay, envelope({ type: 'custom', name: 'read.file' })] },
+    ];
+    for (const candidate of cases) await expectRejected(candidate);
+    await expect(
+      translatedRequest({
+        model: 'qwen',
+        input: [replay, envelope({ name: 'read_file' }, { name: 'status' })],
+        tool_choice: { type: 'function', name: 'status' },
+      }),
+    ).rejects.toThrow('Transformed tool name collision: read_file');
+
+    const repeated = { ...replay, id: 'item_two', call_id: 'call_two' };
+    const result = await translatedRequest({ model: 'qwen', input: [envelope(read), replay, repeated] });
+    expect(result.input).toEqual([
+      { ...replay, name: 'read_file' },
+      { ...repeated, name: 'read_file' },
+    ]);
+  });
+
+  it('applies namespace description updates and clears without altering multipart developer messages', async () => {
+    const declaration: ResponsesTool = {
+      type: 'namespace',
+      name: 'editor',
+      description: 'Old instructions.',
+      tools: [
+        { name: 'find', description: 'Find text.' },
+        { name: 'list', description: 'List files.' },
+      ],
+    };
+    const update = developerNotice('Keep this part.', 'Updated instructions for the editor namespace:\nRead-only tools.', 'Keep this too.');
+    const clear = developerNotice('The editor namespace no longer has additional instructions.', 'Keep this last.');
+    const updated = await translatedRequest({ model: 'qwen', input: [envelope(declaration), update] });
+    expect(updated.tools?.map(({ description }) => description)).toEqual([
+      'Read-only tools.\n\nFind text.',
+      'Read-only tools.\n\nList files.',
+    ]);
+    expect(updated.input).toEqual([update]);
+
+    const cleared = await translatedRequest({ model: 'qwen', input: [envelope(declaration), update, clear] });
+    expect(cleared.tools?.map(({ description }) => description)).toEqual(['Find text.', 'List files.']);
+    expect(cleared.input).toEqual([update, clear]);
+  });
+
+  it('restricts the exact callable aliases and supports the existing hosted search mapping', async () => {
+    const base = {
+      model: 'qwen',
+      tools: [{ type: 'web_search' }],
+      input: [envelope(read, { name: 'status' }, { type: 'namespace', name: 'mcp__search', tools: [{ name: 'find' }] })],
+    };
+    const options = { webSearchTool: { namespace: 'mcp__search', tool: 'find' } };
+    const readChoice = { type: 'function', name: 'read.file' };
+    const searchChoice = { type: 'web_search' };
+    const choices = [
+      { selector: readChoice, mode: 'required', aliases: ['read_file'] },
+      { selector: searchChoice, mode: 'required', aliases: ['mcp__search__find'] },
+      ...['auto', 'required'].map((mode) => ({
+        selector: { type: 'allowed_tools', mode, tools: [readChoice, searchChoice] },
+        mode,
+        aliases: ['mcp__search__find', 'read_file'],
+      })),
+    ];
+    for (const { selector, mode, aliases } of choices) {
+      const result = await translatedRequest({ ...base, tool_choice: selector }, options);
+      expect(result.tool_choice).toBe(mode);
+      expect(result.tools?.map(({ name }) => name).sort()).toEqual(aliases);
+    }
+    await expect(translatedRequest({ ...base, tool_choice: 'none' }, options)).resolves.toMatchObject({ tool_choice: 'none' });
+  });
+
+  it('rejects unavailable or aliased selections and native tool overrides before upstream', async () => {
+    const group: ResponsesTool = { type: 'namespace', name: 'mcp__editor', tools: [{ name: 'find' }] };
+    const base = { model: 'qwen', input: [envelope(read, group)] };
+    const readChoice = { type: 'function', name: 'read.file' };
+    const cases = [
+      { ...base, tool_choice: { ...readChoice, name: 'read_file' } },
+      { ...base, input: [envelope({ ...read, defer_loading: true })], tool_choice: readChoice },
+      { ...base, input: [...base.input, developerNotice(`${withdrawTool}\n- read.file`)], tool_choice: readChoice },
+      { ...base, tool_choice: readChoice, extra_params: { tools: [] } },
+      { ...base, tool_choice: readChoice, extra_params: { tool_choice: 'auto' } },
+    ];
+    for (const candidate of cases) await expectRejected(candidate);
+    await expectRejected(
+      {
+        ...base,
+        tool_choice: { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', namespace: 'mcp__editor', name: 'find' }] },
+      },
+      { excludedMcpTools: [{ namespace: 'mcp__editor', tools: ['find'] }] },
+    );
   });
 });

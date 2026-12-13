@@ -104,6 +104,194 @@ function sseEvents(text: string): JsonObject[] {
   return [...text.matchAll(/^data: (.+)$/gm)].map((match) => JSON.parse(match[1] ?? '') as JsonObject);
 }
 
+describe('additional tools over HTTP', () => {
+  const tool = {
+    type: 'namespace',
+    name: 'editor',
+    tools: [
+      {
+        type: 'custom',
+        name: 'apply_patch',
+        format: { type: 'grammar', syntax: 'lark', definition: 'start: "PATCH"' },
+      },
+    ],
+  };
+  const envelope = { type: 'additional_tools', role: 'developer', tools: [tool] };
+  const withdrawal = (name: string): JsonObject => ({
+    type: 'message',
+    role: 'developer',
+    content: [{ type: 'input_text', text: `The following tools are no longer available. Do not call them:\n- ${name}` }],
+  });
+
+  it.each([false, true])('rejects invalid envelopes, notices, and continuations before upstream (stream=%s)', async (stream) => {
+    mockFetch(() => Response.json({ status: 'completed', output: [] }));
+    const invalidBodies: JsonObject[] = [
+      { input: [{ ...envelope, role: 'user' }] },
+      { input: [{ ...envelope, id: 42 }] },
+      { input: [{ ...envelope, tools: {} }] },
+      { input: [{ ...envelope, tools: [{ type: 'function', name: 'status', defer_loading: 'true' }] }] },
+      { input: [{ ...envelope, tools: [{ type: 'tool_search' }] }] },
+      { input: [envelope, withdrawal('')] },
+      { input: [envelope, withdrawal('editor.apply_patch')], tools: [{ type: 'function', name: 'editor.apply_patch' }] },
+      { input: [envelope], previous_response_id: 'resp_previous' },
+      { input: [withdrawal('editor.apply_patch')], previous_response_id: 'resp_previous' },
+    ];
+    await withBridge(bridgeConfig(), async (port) => {
+      for (const body of invalidBodies) {
+        const result = await request(port, 'POST', '/v1/responses', JSON.stringify({ model: 'qwen', stream, ...body }));
+        expect(result.status, JSON.stringify(body)).toBe(400);
+        expect(result.headers['content-type']).toContain('application/json');
+      }
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([false, true])('restores the custom call and replays it after withdrawal (stream=%s)', async (stream) => {
+    const call = {
+      type: 'function_call',
+      id: 'item_patch',
+      call_id: 'call_patch',
+      name: 'editor__apply_patch',
+      arguments: '{"input":"PATCH"}',
+      status: 'completed',
+    };
+    const notice = withdrawal('editor.apply_patch');
+    const resultItem = { type: 'custom_tool_call_output', id: 'item_result', call_id: call.call_id, output: 'patch applied' };
+    const mappedCall = {
+      type: 'custom_tool_call',
+      id: call.id,
+      call_id: call.call_id,
+      namespace: 'editor',
+      name: 'apply_patch',
+      input: 'PATCH',
+      status: 'completed',
+    };
+    const upstreamRequests: JsonObject[] = [];
+    mockFetch((_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected a JSON request body');
+      upstreamRequests.push(JSON.parse(init.body) as JsonObject);
+      const first = upstreamRequests.length === 1;
+      const response = { status: 'completed', output: first ? [call] : [] };
+      return stream
+        ? sse([
+            ...(first
+              ? [
+                  { type: 'response.output_item.added', output_index: 0, item: { ...call, arguments: '' } },
+                  { type: 'response.function_call_arguments.delta', output_index: 0, item_id: call.id, delta: call.arguments },
+                  { type: 'response.output_item.done', output_index: 0, item: call },
+                ]
+              : []),
+            { type: 'response.completed', response },
+          ])
+        : Response.json(response);
+    });
+
+    await withBridge(bridgeConfig(), async (port) => {
+      const first = await request(port, 'POST', '/v1/responses', JSON.stringify({ model: 'qwen', stream, input: [envelope] }));
+      expect(first.status).toBe(200);
+      if (stream) {
+        const events = sseEvents(first.text);
+        expect(events.map(({ type }) => type)).toEqual(['response.output_item.added', 'response.output_item.done', 'response.completed']);
+        expect(events.slice(0, 2).map(({ item }) => item)).toEqual([mappedCall, mappedCall]);
+        expect(events[2]?.response).toMatchObject({ output: [mappedCall] });
+      } else {
+        expect(JSON.parse(first.text) as unknown).toMatchObject({ output: [mappedCall] });
+      }
+
+      const next = await request(
+        port,
+        'POST',
+        '/v1/responses',
+        JSON.stringify({ model: 'qwen', stream, input: [envelope, mappedCall, resultItem, notice] }),
+      );
+      expect(next.status).toBe(200);
+      const nextOutput: unknown = stream ? sseEvents(next.text).at(-1)?.response : JSON.parse(next.text);
+      expect(nextOutput).toMatchObject({ status: 'completed', output: [] });
+    });
+
+    const grammar: unknown = expect.stringContaining('start: "PATCH"');
+    expect(upstreamRequests).toMatchObject([
+      {
+        input: [],
+        tools: [
+          {
+            type: 'function',
+            name: call.name,
+            description: grammar,
+            parameters: { required: ['input'] },
+          },
+        ],
+      },
+      { input: [call, { ...resultItem, type: 'function_call_output' }, notice], tools: [] },
+    ]);
+  });
+
+  it.each([
+    { stream: false, terminalOnly: true, forbiddenBy: 'allowed_tools' },
+    { stream: true, terminalOnly: false, forbiddenBy: 'allowed_tools' },
+    { stream: true, terminalOnly: true, forbiddenBy: 'none' },
+  ])(
+    'rejects an upstream call forbidden by $forbiddenBy (stream=$stream, terminalOnly=$terminalOnly)',
+    async ({ stream, terminalOnly, forbiddenBy }) => {
+      const call = { type: 'function_call', id: 'item_status', call_id: 'call_status', name: 'status', arguments: '{}' };
+      const response = { status: 'completed', output: [call] };
+      let signal: AbortSignal | undefined;
+      mockFetch((_url, init) => {
+        signal = init?.signal ?? undefined;
+        return stream
+          ? sse([
+              ...(terminalOnly ? [] : [{ type: 'response.output_item.added', output_index: 0, item: call }]),
+              { type: 'response.completed', response },
+            ])
+          : Response.json(response);
+      });
+      const choice =
+        forbiddenBy === 'none'
+          ? 'none'
+          : { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'custom', namespace: 'editor', name: 'apply_patch' }] };
+      const body = { model: 'qwen', stream, input: [envelope], tools: [{ name: 'status' }], tool_choice: choice };
+
+      await withBridge(bridgeConfig(), async (port) => {
+        const result = await request(port, 'POST', '/v1/responses', JSON.stringify(body));
+        if (stream) {
+          expect(sseEvents(result.text).map(({ type }) => type)).toEqual(['response.failed']);
+          expect(signal?.aborted).toBe(true);
+        } else {
+          expect(result.status).toBe(502);
+          expect(JSON.parse(result.text) as unknown).not.toHaveProperty('output');
+        }
+      });
+    },
+  );
+
+  it('aborts streaming generation after the client disconnects', async () => {
+    const { promise: started, resolve: notifyStarted } = Promise.withResolvers<AbortSignal>();
+    mockFetch((_url, init) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error('Expected an upstream abort signal');
+      notifyStarted(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    await withBridge(bridgeConfig(), async (port) => {
+      const client = http.request({ host: '127.0.0.1', port, path: '/v1/responses', method: 'POST' });
+      client.on('error', () => {
+        // An intentional disconnect can reset the socket.
+      });
+      client.end(JSON.stringify({ model: 'qwen', stream: true, input: [envelope] }));
+      const signal = await started;
+      client.destroy();
+      await vi.waitFor(() => {
+        expect(signal.aborted).toBe(true);
+      });
+    });
+  });
+});
+
 describe('configuration validation', () => {
   it('loads defaults, object URL forms, and explicit MCP disablement', async () => {
     await expect(loadConfig()).resolves.toEqual({

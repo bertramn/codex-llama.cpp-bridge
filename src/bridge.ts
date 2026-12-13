@@ -1,315 +1,41 @@
+import { isJsonObject, isJsonObjectArray, stringFromUnknown } from './json.js';
+import { ResponsesRequestError, transformResponsesTools, unsupportedToolError } from './tool-declarations.js';
+import { resolveToolHistory, responsesInputForUpstream } from './tool-history.js';
 import type {
   BridgeConfig,
+  FunctionToolChoice,
   JsonObject,
-  McpToolExclusion,
-  McpToolReference,
   ResponsesRequest,
   ResponsesResponse,
   ResponsesTool,
   ToolRegistry,
-  ToolRegistryEntry,
+  ToolTransformOptions,
+  UpstreamToolChoice,
 } from './types.js';
 
-export interface ToolTransformOptions {
-  excludedMcpTools?: McpToolExclusion[] | undefined;
-  webSearchTool?: McpToolReference | undefined;
-}
-
-export class ResponsesRequestError extends Error {}
-
-function unsupportedToolError(type: unknown): ResponsesRequestError {
-  return new ResponsesRequestError(
-    type === 'web_search' || type === 'web_search_preview'
-      ? 'Hosted web search requires a webSearchTool mapping to an available Codex MCP search tool.'
-      : `Unsupported Responses tool type: ${String(type)}`,
-  );
-}
-
-function stringFromUnknown(value: unknown, fallback = ''): string {
-  if (value == null) return fallback;
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
-  return fallback;
-}
-
-export function sanitizeToolName(name: unknown, fallback = 'tool'): string {
-  const sanitized = stringFromUnknown(name, fallback).replace(/[^A-Za-z0-9_-]/g, '_');
-  return sanitized || fallback;
-}
-
-export function namespaceToolName(namespaceName: string, toolName: unknown): string {
-  return `${sanitizeToolName(namespaceName, 'namespace')}__${sanitizeToolName(toolName, 'tool')}`;
-}
+export { namespaceToolName, ResponsesRequestError, sanitizeToolName, transformResponsesTools } from './tool-declarations.js';
+export { responsesInputForUpstream } from './tool-history.js';
+export type { ToolTransformOptions } from './types.js';
 
 function parseJsonObject(value: unknown): JsonObject {
-  if (value != null && typeof value === 'object' && !Array.isArray(value)) return value as JsonObject;
+  if (isJsonObject(value)) return value;
   try {
     const parsed = JSON.parse(stringFromUnknown(value, '{}')) as unknown;
-    return parsed != null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as JsonObject) : {};
+    return isJsonObject(parsed) ? parsed : {};
   } catch {
     return {};
   }
 }
 
-function customToolDescription(tool: ResponsesTool): string {
-  const parts = [tool.description ?? 'Call the custom tool.'];
-  if (tool.format?.definition) parts.push(`Input must match this ${tool.format.syntax ?? ''} grammar:\n${tool.format.definition}`);
-  if (tool.name === 'apply_patch') parts.push('Example input:\n*** Begin Patch\n*** Add File: example.txt\n+hello\n*** End Patch\n');
-  return parts.filter(Boolean).join('\n\n');
-}
-
-function functionTool(tool: ResponsesTool, fallbackName = 'function'): ResponsesTool {
-  return {
-    type: 'function',
-    name: sanitizeToolName(tool.name, fallbackName),
-    description: tool.description ?? '',
-    parameters: tool.parameters ?? { type: 'object', properties: {}, additionalProperties: true },
-    strict: tool.strict ?? true,
-  };
-}
-
-function customTool(tool: ResponsesTool): ResponsesTool {
-  const description = customToolDescription(tool);
-  return functionTool(
-    {
-      name: sanitizeToolName(tool.name, 'custom_tool'),
-      description,
-      parameters: {
-        type: 'object',
-        properties: { input: { type: 'string', description } },
-        required: ['input'],
-        additionalProperties: false,
-      },
-      strict: true,
-    },
-    'custom_tool',
-  );
-}
-
-function addTool(responseTools: ResponsesTool[], registry: ToolRegistry, tool: ResponsesTool, entry?: ToolRegistryEntry): void {
-  const name = stringFromUnknown(tool.name);
-  if (responseTools.some((existing) => existing.name === name)) {
-    throw new ResponsesRequestError(`Transformed tool name collision: ${name}`);
-  }
-  responseTools.push(tool);
-  if (entry) registry.set(name, entry);
-}
-
-function isExcludedMcpTool(namespaceName: string, toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
-  const sanitizedNamespace = sanitizeToolName(namespaceName, 'namespace');
-  const sanitizedTool = sanitizeToolName(toolName, 'tool');
-  const fullName = namespaceToolName(sanitizedNamespace, sanitizedTool);
-  return excludedMcpTools.some((exclusion) => {
-    if (sanitizeToolName(exclusion.namespace, 'namespace') !== sanitizedNamespace) return false;
-    return exclusion.tools.some((tool) => {
-      const excludedTool = sanitizeToolName(tool, 'tool');
-      return excludedTool === sanitizedTool || excludedTool === fullName;
-    });
-  });
-}
-
-function isExcludedFlatMcpTool(toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
-  const name = sanitizeToolName(toolName, 'function');
-  return excludedMcpTools.some((exclusion) => {
-    const prefix = `${sanitizeToolName(exclusion.namespace, 'namespace')}__`;
-    return name.startsWith(prefix) && isExcludedMcpTool(exclusion.namespace, name.slice(prefix.length), [exclusion]);
-  });
-}
-
-function validateResponsesTools(value: unknown, location = 'tools', inNamespace = false): void {
-  if (!Array.isArray(value)) throw new ResponsesRequestError(`${location} must be an array`);
-  const tools: unknown[] = value;
-  for (const [index, raw] of tools.entries()) {
-    const field = `${location}[${String(index)}]`;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new ResponsesRequestError(`${field} must be an object`);
-    }
-    const tool = raw as JsonObject;
-    if (tool.type !== undefined && typeof tool.type !== 'string') {
-      throw new ResponsesRequestError(`${field}.type must be a string`);
-    }
-    const type = tool.type ?? 'function';
-    if (tool.description !== undefined && typeof tool.description !== 'string') {
-      throw new ResponsesRequestError(`${field}.description must be a string`);
-    }
-    if (tool.strict !== undefined && tool.strict !== null && typeof tool.strict !== 'boolean') {
-      throw new ResponsesRequestError(`${field}.strict must be a boolean or null`);
-    }
-    if (
-      tool.parameters !== undefined &&
-      tool.parameters !== null &&
-      (typeof tool.parameters !== 'object' || Array.isArray(tool.parameters))
-    ) {
-      throw new ResponsesRequestError(`${field}.parameters must be an object or null`);
-    }
-    if (tool.format !== undefined) {
-      if (!tool.format || typeof tool.format !== 'object' || Array.isArray(tool.format)) {
-        throw new ResponsesRequestError(`${field}.format must be an object`);
-      }
-      const format = tool.format as JsonObject;
-      for (const key of ['type', 'syntax', 'definition']) {
-        if (format[key] !== undefined && typeof format[key] !== 'string') {
-          throw new ResponsesRequestError(`${field}.format.${key} must be a string`);
-        }
-      }
-    }
-    if (inNamespace && type !== 'function' && type !== 'custom') {
-      throw new ResponsesRequestError(`Unsupported Responses tool type: ${type}`);
-    }
-    if (type === 'function' || type === 'custom' || type === 'namespace') {
-      if (typeof tool.name !== 'string' || tool.name.trim().length === 0) {
-        throw new ResponsesRequestError(`${field}.name must be a non-empty string`);
-      }
-    }
-    if (type === 'namespace') validateResponsesTools(tool.tools, `${field}.tools`, true);
-  }
-}
-
-export function transformResponsesTools(
-  tools: ResponsesTool[] = [],
-  options: ToolTransformOptions = {},
-): { responseTools: ResponsesTool[]; registry: ToolRegistry; webSearchToolName?: string } {
-  validateResponsesTools(tools);
-  const responseTools: ResponsesTool[] = [];
-  const registry: ToolRegistry = new Map();
-  let hostedSearchRequested = false;
-
-  for (const tool of tools) {
-    if (tool.type === 'web_search' || tool.type === 'web_search_preview') {
-      hostedSearchRequested = true;
-      continue;
-    }
-    if ((tool.type ?? 'function') === 'function') {
-      if (isExcludedFlatMcpTool(tool.name, options.excludedMcpTools)) continue;
-      const originalName = stringFromUnknown(tool.name) || 'function';
-      const converted = functionTool(tool);
-      addTool(
-        responseTools,
-        registry,
-        converted,
-        converted.name === originalName ? undefined : { kind: 'client_function', name: originalName },
-      );
-      continue;
-    }
-
-    if (tool.type === 'custom') {
-      const converted = customTool(tool);
-      const originalName = stringFromUnknown(tool.name) || 'custom_tool';
-      addTool(responseTools, registry, converted, {
-        kind: 'client_custom',
-        name: originalName,
-      });
-      continue;
-    }
-
-    if (tool.type === 'namespace') {
-      const originalNamespace = stringFromUnknown(tool.name) || 'namespace';
-      const namespace = sanitizeToolName(originalNamespace, 'namespace');
-      for (const nested of Array.isArray(tool.tools) ? tool.tools : []) {
-        if (isExcludedMcpTool(namespace, nested.name, options.excludedMcpTools)) continue;
-        const originalToolName = stringFromUnknown(nested.name) || 'tool';
-        const name = namespaceToolName(namespace, nested.name);
-        const described = { ...nested, description: [tool.description, nested.description].filter(Boolean).join('\n\n') };
-        const converted = nested.type === 'custom' ? customTool(described) : functionTool(described);
-        addTool(
-          responseTools,
-          registry,
-          { ...converted, name },
-          nested.type === 'custom'
-            ? { kind: 'client_custom', namespace: originalNamespace, name: originalToolName }
-            : { kind: 'mcp', namespace: originalNamespace, tool: originalToolName },
-        );
-      }
-      continue;
-    }
-
-    throw unsupportedToolError(tool.type);
-  }
-
-  let webSearchToolName: string | undefined;
-  if (options.webSearchTool && !isExcludedMcpTool(options.webSearchTool.namespace, options.webSearchTool.tool, options.excludedMcpTools)) {
-    const target = options.webSearchTool;
-    const flattenedName = namespaceToolName(target.namespace, target.tool);
-    webSearchToolName =
-      [...registry].find(([, entry]) => entry.kind === 'mcp' && entry.namespace === target.namespace && entry.tool === target.tool)?.[0] ??
-      responseTools.find((tool) => tool.name === flattenedName && !registry.has(flattenedName))?.name;
-  }
-  if (hostedSearchRequested && !webSearchToolName) {
-    throw unsupportedToolError('web_search');
-  }
-  return { responseTools, registry, ...(webSearchToolName ? { webSearchToolName } : {}) };
-}
-
-export function responsesInputForUpstream(input: unknown): unknown {
-  if (!Array.isArray(input)) return input;
-  const items = input as unknown[];
-  return items.map((rawItem) => {
-    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return rawItem;
-    const item = rawItem as JsonObject;
-    if (item.type === 'custom_tool_call') {
-      return {
-        type: 'function_call',
-        id: item.id,
-        call_id: item.call_id,
-        name: item.namespace ? namespaceToolName(stringFromUnknown(item.namespace), item.name) : sanitizeToolName(item.name, 'custom_tool'),
-        arguments: JSON.stringify({ input: item.input ?? '' }),
-        status: item.status,
-      };
-    }
-    if (item.type === 'custom_tool_call_output') {
-      return { ...item, type: 'function_call_output' };
-    }
-    if (item.type === 'function_call' && item.namespace) {
-      const rest = { ...item };
-      delete rest.namespace;
-      return { ...rest, name: namespaceToolName(stringFromUnknown(item.namespace), item.name) };
-    }
-    if (item.type === 'function_call') return { ...item, name: sanitizeToolName(item.name, 'function') };
-    return item;
-  });
-}
-
-function toolChoiceForUpstream(
-  toolChoice: unknown,
+function functionChoiceForUpstream(
+  choice: JsonObject,
   responseTools: ResponsesTool[],
   registry: ToolRegistry,
-  webSearchToolName?: string,
-): unknown {
-  if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') {
-    if (toolChoice === 'required' && responseTools.length === 0) {
-      throw new ResponsesRequestError('tool_choice "required" needs an available tool');
-    }
-    return toolChoice;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) {
-    throw new ResponsesRequestError('tool_choice must be "auto", "none", "required", or a tool choice object');
-  }
-  const choice = toolChoice as JsonObject;
+  webSearchToolName: string | undefined,
+): FunctionToolChoice {
   if (choice.type === 'web_search' || choice.type === 'web_search_preview') {
     if (!webSearchToolName || !responseTools.some((tool) => tool.name === webSearchToolName)) throw unsupportedToolError(choice.type);
     return { type: 'function', name: webSearchToolName };
-  }
-  if (choice.type === 'allowed_tools') {
-    if ((choice.mode !== 'auto' && choice.mode !== 'required') || !Array.isArray(choice.tools) || choice.tools.length === 0) {
-      throw new ResponsesRequestError('allowed_tools requires mode "auto" or "required" and a non-empty tools array');
-    }
-    return {
-      ...choice,
-      tools: choice.tools.map((entry: unknown) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-          throw new ResponsesRequestError('allowed_tools entries must be tool choice objects');
-        }
-        const tool = entry as JsonObject;
-        if (tool.type === 'web_search' || tool.type === 'web_search_preview') {
-          return toolChoiceForUpstream(tool, responseTools, registry, webSearchToolName);
-        }
-        if (tool.type !== 'function' && tool.type !== 'custom') throw unsupportedToolError(tool.type);
-        if (typeof tool.name !== 'string' || tool.name.length === 0) {
-          throw new ResponsesRequestError('allowed_tools entries require a non-empty tool name');
-        }
-        return toolChoiceForUpstream(tool, responseTools, registry, webSearchToolName);
-      }),
-    };
   }
   if (choice.type !== 'function' && choice.type !== 'custom') throw unsupportedToolError(choice.type);
   if (typeof choice.name !== 'string' || choice.name.trim().length === 0) {
@@ -335,10 +61,79 @@ function toolChoiceForUpstream(
   if (!transformedName || !responseTools.some((tool) => tool.name === transformedName)) {
     throw new ResponsesRequestError(`tool_choice references an unavailable tool: ${namespace ? `${namespace}.` : ''}${choice.name}`);
   }
-  const transformed: JsonObject = { ...choice, name: transformedName };
+  const transformed: FunctionToolChoice = { ...choice, type: 'function', name: transformedName };
   delete transformed.namespace;
-  if (choice.type === 'custom') transformed.type = 'function';
   return transformed;
+}
+
+function toolChoiceForUpstream(
+  choice: unknown,
+  responseTools: ResponsesTool[],
+  registry: ToolRegistry,
+  webSearchToolName?: string,
+): UpstreamToolChoice | undefined {
+  if (choice === undefined || choice === 'auto' || choice === 'none' || choice === 'required') {
+    if (choice === 'required' && responseTools.length === 0) {
+      throw new ResponsesRequestError('tool_choice "required" needs an available tool');
+    }
+    return choice;
+  }
+  if (!isJsonObject(choice)) {
+    throw new ResponsesRequestError('tool_choice must be "auto", "none", "required", or a tool choice object');
+  }
+  if (choice.type !== 'allowed_tools') return functionChoiceForUpstream(choice, responseTools, registry, webSearchToolName);
+
+  const { mode, tools } = choice;
+  if ((mode !== 'auto' && mode !== 'required') || !Array.isArray(tools) || tools.length === 0) {
+    throw new ResponsesRequestError('allowed_tools requires mode "auto" or "required" and a non-empty tools array');
+  }
+  return {
+    ...choice,
+    type: 'allowed_tools',
+    mode,
+    tools: tools.map((entry: unknown) => {
+      if (!isJsonObject(entry)) throw new ResponsesRequestError('allowed_tools entries must be tool choice objects');
+      if ((entry.type === 'function' || entry.type === 'custom') && (typeof entry.name !== 'string' || entry.name.length === 0)) {
+        throw new ResponsesRequestError('allowed_tools entries require a non-empty tool name');
+      }
+      return functionChoiceForUpstream(entry, responseTools, registry, webSearchToolName);
+    }),
+  };
+}
+
+function selectUpstreamTools(responseTools: ResponsesTool[], choice: UpstreamToolChoice | undefined) {
+  if (choice === undefined || typeof choice === 'string') return { tools: responseTools, mode: choice };
+  const selectors = choice.type === 'allowed_tools' ? choice.tools : [choice];
+  const names = new Set(selectors.map(({ name }) => name));
+  return {
+    tools: responseTools.filter((tool) => tool.name !== undefined && names.has(tool.name)),
+    mode: choice.type === 'allowed_tools' ? choice.mode : 'required',
+  };
+}
+
+export function prepareResponsesRequest(
+  request: ResponsesRequest,
+  options: ToolTransformOptions,
+  stream: boolean,
+): { upstreamBody: ResponsesRequest; registry: ToolRegistry; callableAliases?: ReadonlySet<string> } {
+  const history = resolveToolHistory(request, options);
+  if (!history) {
+    const { responseTools, registry, webSearchToolName } = transformResponsesTools(request.tools ?? [], options);
+    return { upstreamBody: responsesRequestForUpstream(request, responseTools, stream, registry, webSearchToolName), registry };
+  }
+  const { input, includeTools, responseTools, registry, webSearchToolName } = history;
+  const choice = toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName);
+  const { tools: selectedTools, mode } = selectUpstreamTools(responseTools, choice);
+  const upstreamInput = responsesInputForUpstream(input);
+  const upstreamBody = upstreamRequestBody(request, upstreamInput, stream, includeTools ? selectedTools : undefined, mode);
+  const callableAliases = new Set(mode === 'none' ? [] : selectedTools.map((tool) => stringFromUnknown(tool.name)));
+  return { upstreamBody, registry, callableAliases };
+}
+
+export function validateUpstreamToolCall(item: unknown, callableAliases: ReadonlySet<string> | undefined): void {
+  if (!callableAliases || !isJsonObject(item) || typeof item.type !== 'string' || !item.type.endsWith('_call')) return;
+  if (item.type === 'function_call' && item.namespace == null && typeof item.name === 'string' && callableAliases.has(item.name)) return;
+  throw new UpstreamHttpError(502, `Unexpected upstream tool call: ${stringFromUnknown(item.name, item.type)}`);
 }
 
 export function responsesRequestForUpstream(
@@ -348,22 +143,29 @@ export function responsesRequestForUpstream(
   registry: ToolRegistry = new Map(),
   webSearchToolName?: string,
 ): ResponsesRequest {
+  const choice = toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName);
+  const upstreamInput = responsesInputForUpstream(request.input);
+  return upstreamRequestBody(request, upstreamInput, stream, request.tools ? responseTools : undefined, choice);
+}
+
+function upstreamRequestBody(
+  request: ResponsesRequest,
+  input: unknown,
+  stream: boolean,
+  tools: ResponsesTool[] | undefined,
+  choice: UpstreamToolChoice | undefined,
+): ResponsesRequest {
   return {
     ...request,
-    input: responsesInputForUpstream(request.input),
-    ...(request.tool_choice !== undefined
-      ? { tool_choice: toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName) }
-      : {}),
+    input,
+    ...(choice !== undefined ? { tool_choice: choice } : {}),
     stream,
-    ...(request.tools ? { tools: responseTools } : {}),
+    ...(tools !== undefined ? { tools } : {}),
   };
 }
 
 export function mapUpstreamOutput(output: JsonObject[] = [], registry: ToolRegistry): JsonObject[] {
-  const items: unknown[] = output;
-  if (!Array.isArray(items) || items.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) {
-    throw new Error('Upstream returned invalid Responses output');
-  }
+  if (!isJsonObjectArray(output)) throw new Error('Upstream returned invalid Responses output');
   return output.map((item) => {
     if (item.type === 'reasoning' && (!Array.isArray(item.summary) || item.summary.length === 0) && Array.isArray(item.content)) {
       const text = item.content
@@ -453,14 +255,8 @@ export class UpstreamHttpError extends Error {
 }
 
 export async function completeResponses(request: ResponsesRequest, config: BridgeConfig, signal?: AbortSignal): Promise<ResponsesResponse> {
-  const { responseTools, registry, webSearchToolName } = transformResponsesTools(request.tools ?? [], {
-    excludedMcpTools: config.excludedMcpTools,
-    webSearchTool: config.webSearchTool,
-  });
-  const response = await upstreamResponses(
-    config.upstream.baseUrl,
-    responsesRequestForUpstream(request, responseTools, false, registry, webSearchToolName),
-    signal,
-  );
+  const { upstreamBody, registry, callableAliases } = prepareResponsesRequest(request, config, false);
+  const response = await upstreamResponses(config.upstream.baseUrl, upstreamBody, signal);
+  for (const item of response.output) validateUpstreamToolCall(item, callableAliases);
   return mapUpstreamResponse(response, registry);
 }

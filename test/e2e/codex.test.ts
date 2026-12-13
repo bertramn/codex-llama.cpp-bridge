@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { JsonObject, McpToolExclusion, ResponsesRequest } from '../../src/types.js';
@@ -95,15 +96,26 @@ interface CodexResult {
   events: JsonObject[];
 }
 
+interface ResponsesIngress {
+  tools: JsonObject[];
+  items: JsonObject[];
+}
+
+interface FixtureOptions {
+  mapWebSearch?: boolean;
+  excludedMcpTools?: McpToolExclusion[];
+  responsesLite?: boolean;
+}
+
 async function fixture(
   handler: (body: ResponsesRequest, res: ServerResponse, turn: number) => void,
-  mapWebSearch = true,
-  excludedMcpTools: McpToolExclusion[] = [],
+  { mapWebSearch = true, excludedMcpTools = [], responsesLite = false }: FixtureOptions = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'bridge-codex-e2e-')));
   const home = path.join(root, 'home');
   const workspace = path.join(root, 'workspace');
   const requests: ResponsesRequest[] = [];
+  const ingress: ResponsesIngress[] = [];
   const mcpCalls: JsonObject[] = [];
   const errors: unknown[] = [];
   const children: ChildProcess[] = [];
@@ -144,6 +156,7 @@ async function fixture(
           truncation_policy: { mode: 'bytes', limit: 10000 },
           experimental_supported_tools: [],
           input_modalities: ['text'],
+          ...(responsesLite ? { use_responses_lite: true, tool_mode: 'direct', supports_search_tool: false } : {}),
         },
       ],
     }),
@@ -177,7 +190,7 @@ async function fixture(
         break;
       case 'tools/list':
         result = {
-          tools: ['search', 'mcp__search__search', 'hidden'].map((name) => ({
+          tools: (responsesLite ? ['search'] : ['search', 'mcp__search__search', 'hidden']).map((name) => ({
             name,
             description: 'Return a synthetic search result without network access.',
             annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -251,6 +264,50 @@ async function fixture(
   expect(health.status).toBe(200);
   expect(await health.json()).toMatchObject({ status: 'ready', protocol: 'native-responses' });
 
+  let responsesBaseUrl = baseUrl;
+  if (responsesLite) {
+    const forward = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      if (req.method !== 'POST' || req.url !== '/v1/responses') throw new Error('Unexpected request to Codex ingress capture');
+      const body = await readRequest(req);
+      ingress.push({
+        tools: Array.isArray(body.tools) ? body.tools.map(object) : [],
+        items: inputItems(body as ResponsesRequest).filter((item) =>
+          ['additional_tools', 'function_call', 'function_call_output'].includes(String(item.type)),
+        ),
+      });
+      const abort = new AbortController();
+      const abortBridge = (): void => {
+        abort.abort();
+      };
+      res.once('close', abortBridge);
+      try {
+        const response = await fetch(`${baseUrl}/responses`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: abort.signal,
+        });
+        res.writeHead(response.status, { 'content-type': response.headers.get('content-type') ?? 'application/json' });
+        if (response.body) await pipeline(response.body, res);
+        else res.end();
+      } finally {
+        res.off('close', abortBridge);
+      }
+    };
+    const capture = http.createServer((req, res) => {
+      void forward(req, res).catch((error: unknown) => {
+        if (res.destroyed) return;
+        errors.push(error);
+        if (res.headersSent) res.destroy(error instanceof Error ? error : undefined);
+        else res.writeHead(500).end(String(error));
+      });
+    });
+    capture.listen(0, '127.0.0.1');
+    await once(capture, 'listening');
+    servers.push(capture);
+    responsesBaseUrl = `http://127.0.0.1:${String((capture.address() as AddressInfo).port)}/v1`;
+  }
+
   const run = async (overrides: string[] = []): Promise<CodexResult> => {
     const config = [
       'model="qwen"',
@@ -259,12 +316,13 @@ async function fixture(
       `model_catalog_json=${JSON.stringify(modelCatalog)}`,
       'approval_policy="never"',
       'model_providers.llama_cpp_bridge.name="Local fixture bridge"',
-      `model_providers.llama_cpp_bridge.base_url=${JSON.stringify(baseUrl)}`,
+      `model_providers.llama_cpp_bridge.base_url=${JSON.stringify(responsesBaseUrl)}`,
       'model_providers.llama_cpp_bridge.wire_api="responses"',
       'model_providers.llama_cpp_bridge.requires_openai_auth=false',
       'model_providers.llama_cpp_bridge.request_max_retries=0',
       'model_providers.llama_cpp_bridge.stream_max_retries=0',
       `mcp_servers.search.url=${JSON.stringify(new URL('/mcp/search', baseUrl).href)}`,
+      ...(responsesLite ? ['features.incremental_tools=true', 'mcp_servers.search.default_tools_approval_mode="approve"'] : []),
       ...overrides,
     ];
     return new Promise((resolve, reject) => {
@@ -308,7 +366,7 @@ async function fixture(
       child.stdin?.end();
     });
   };
-  return { run, requests, mcpCalls, baseUrl, workspace };
+  return { run, requests, ingress, mcpCalls, baseUrl, workspace };
 }
 
 function inputItems(request: ResponsesRequest | undefined): JsonObject[] {
@@ -481,10 +539,89 @@ describe('real Codex CLI through the built bridge', () => {
     expect(messages(result)).toEqual(['search-finished']);
   });
 
+  it('executes an MCP tool disclosed only in additional_tools and replays the result', async () => {
+    const namespace = 'mcp__search';
+    const name = 'search';
+    const flattenedName = 'mcp__search__search';
+    const callId = 'call_additional_search';
+    const args = { query: 'synthetic envelope test' };
+    const context = await fixture(
+      (_body, res, turn) => {
+        respond(
+          res,
+          turn === 1
+            ? [
+                {
+                  type: 'function_call',
+                  id: 'fc_additional_search',
+                  call_id: callId,
+                  name: flattenedName,
+                  arguments: JSON.stringify(args),
+                  status: 'completed',
+                },
+              ]
+            : [message('additional-search-finished')],
+          turn,
+        );
+      },
+      { responsesLite: true, mapWebSearch: false },
+    );
+    const result = await context.run();
+    expect(result.code, result.stderr).toBe(0);
+    expect(context.ingress).toHaveLength(2);
+    expect(context.requests).toHaveLength(2);
+
+    const hasGroupedSearch = (tools: JsonObject[]): boolean =>
+      tools.some(
+        (tool) =>
+          tool.type === 'namespace' &&
+          tool.name === namespace &&
+          Array.isArray(tool.tools) &&
+          tool.tools.map(object).some((member) => member.type === 'function' && member.name === name),
+      );
+    const [firstIngress, secondIngress] = context.ingress;
+    expect(hasGroupedSearch(firstIngress?.tools ?? [])).toBe(false);
+    expect(firstIngress?.tools.some((tool) => tool.name === name || tool.name === flattenedName)).toBe(false);
+    const envelope = firstIngress?.items.find(
+      (item) =>
+        item.type === 'additional_tools' &&
+        item.role === 'developer' &&
+        Array.isArray(item.tools) &&
+        hasGroupedSearch(item.tools.map(object)),
+    );
+    expect(envelope).toBeDefined();
+
+    for (const request of context.requests) {
+      expect(request.tools?.find((tool) => tool.name === flattenedName)).toMatchObject({
+        type: 'function',
+        parameters: { required: ['query'] },
+      });
+      expect(inputItems(request).some((item) => item.type === 'additional_tools')).toBe(false);
+    }
+    expect(context.mcpCalls).toHaveLength(1);
+    expect(context.mcpCalls[0]).toMatchObject({ name, arguments: args });
+
+    const codexCall = secondIngress?.items.find((item) => item.type === 'function_call' && item.call_id === callId);
+    const codexOutput = secondIngress?.items.find((item) => item.type === 'function_call_output' && item.call_id === callId);
+    expect(codexCall).toMatchObject({ name, namespace, arguments: JSON.stringify(args) });
+    expect(JSON.stringify(codexOutput?.output)).toContain('fixture:search');
+
+    const translatedHistory = inputItems(context.requests[1]);
+    const translatedCall = translatedHistory.find((item) => item.type === 'function_call' && item.call_id === callId);
+    const translatedOutput = translatedHistory.find((item) => item.type === 'function_call_output' && item.call_id === callId);
+    expect(translatedCall).toMatchObject({ name: flattenedName, arguments: JSON.stringify(args) });
+    expect(translatedCall).not.toHaveProperty('namespace');
+    expect(translatedOutput?.output).toEqual(codexOutput?.output);
+    expect(messages(result)).toEqual(['additional-search-finished']);
+  });
+
   it('reports an unconfigured hosted-search mapping instead of returning an unexecutable tool call', async () => {
-    const context = await fixture(() => {
-      throw new Error('Hosted search must not reach upstream');
-    }, false);
+    const context = await fixture(
+      () => {
+        throw new Error('Hosted search must not reach upstream');
+      },
+      { mapWebSearch: false },
+    );
     const result = await context.run(['web_search="live"']);
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toContain('Hosted web search requires a webSearchTool mapping');
@@ -511,8 +648,7 @@ describe('real Codex CLI through the built bridge', () => {
           turn,
         );
       },
-      true,
-      [{ namespace: 'mcp__search', tools: ['hidden'] }],
+      { excludedMcpTools: [{ namespace: 'mcp__search', tools: ['hidden'] }] },
     );
     const result = await context.run();
     expect(result.code, result.stderr).toBe(0);

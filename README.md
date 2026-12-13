@@ -112,6 +112,18 @@ codex --profile llama-cpp
 
 This profile uses Exa for live web search. See [Web Search](#web-search) to verify a search or switch providers. [Codex profile configuration](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence)
 
+### Responses Lite Opt-In
+
+Use a separate profile and model catalog to enable incremental tool declarations with Codex CLI `0.177.3`.
+
+1. In the selected model entry, set `use_responses_lite` to `true`, `tool_mode` to `"direct"`, and `supports_search_tool` to `false`.
+2. In the profile, point `model_catalog_json` at that catalog. Set `features.incremental_tools = true` and `web_search = "disabled"`.
+3. Configure your direct MCP tools and start a fresh Codex session.
+
+The bridge reads `additional_tools` declarations and Codex’s default tool notices from the full request history. `tool_search` and
+continuations that omit that history are outside this profile’s scope. See the [request contract](DESIGN.md#additional-tools-target-state)
+and [live smoke test](MANUAL_TEST_PROMPTS.md#additional-tools-with-live-llamacpp).
+
 ## Ollama
 
 The [Ollama example](examples/ollama/README.md) has its own Codex profile and model catalog. It connects directly to Ollama on port 11434, defaults to Gemma 4 31B MLX, and makes Exa available as an MCP tool.

@@ -4,6 +4,11 @@ model_provider = "llama_cpp_bridge"
 model_catalog_json = "local-inference/llama.cpp/models.json"
 web_search = "live"
 
+# For Responses Lite with Codex 0.177.3, use a separate profile and catalog.
+# In its model entry set use_responses_lite=true, tool_mode="direct", and
+# supports_search_tool=false. In that profile set web_search="disabled" and
+# features.incremental_tools=true, then start a fresh Codex session.
+
 [model_providers.llama_cpp_bridge]
 name = "llama.cpp through codex-llama.cpp-bridge"
 base_url = "http://127.0.0.1:10901/v1"

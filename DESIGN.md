@@ -59,6 +59,61 @@ and MCP relay processes so abandoned turns do not retain model or process capaci
 The optional MCP relay forwards end-to-end headers, including MCP session identifiers, but removes hop-by-hop headers and fields
 named by `Connection` in both directions. Multiple `Set-Cookie` headers remain separate.
 
+### Additional Tools Target State
+
+[Issue #2](https://github.com/bertramn/codex-llama.cpp-bridge/issues/2) translates Codex 0.177.3 `additional_tools` items into one
+llama.cpp function list per response. Codex runs the tools. [Issue #1](https://github.com/bertramn/codex-llama.cpp-bridge/issues/1) covers `tool_search`.
+
+#### Request Contract
+
+1. **Validate.** Each envelope requires `role: "developer"` and a `tools` array. An optional `id` is a string. An empty array
+   adds zero tools. Apply existing validation to function, custom, and namespace declarations. Return HTTP 400 for malformed
+   envelopes or unsupported tool types before upstream contact and SSE headers. Reject non-null `previous_response_id` on requests
+   containing an envelope or a supported notice. Other requests use the existing path.
+2. **Apply changes in order.** Start with top-level declarations. Key each tool by its original namespace and name. Match all
+   notices before sanitizing names.
+
+   - **Declaration.** For function and custom tools, absent or false `defer_loading` activates. True defers, including an already
+     active tool. Other values receive HTTP 400.
+   - **Repeat.** Compare JSON with existing defaults, ignoring object key order. Compare deferral and namespace descriptions
+     separately. Reject conflicting duplicates within one envelope and type changes across declarations or replayed calls, even
+     after withdrawal. The latest envelope wins. Active envelope definitions must agree with active top-level definitions until
+     withdrawal or deferral retires them.
+   - **Withdrawal.** Match the pinned default headings on a developer message with one `input_text` part. Accept a namespace
+     section, a tool section, or both in that order with a blank line between them. Each `- ` entry removes a namespace or an
+     original standalone or `namespace.member` name. Unknown names have no effect. Reject a recognized heading with malformed
+     entries or ambiguous names.
+   - **Namespace description.** Omission retains the description. Empty text or a whole-namespace withdrawal clears it. Apply
+     default update and clear notices per `input_text` part of developer messages, including multipart messages. The latest
+     description applies to all active members.
+
+3. **Restrict.** Apply `excludedMcpTools`. Check alias collisions across the remaining active tools and actual replayed calls.
+   Resolve selectors against original identities and use the existing top-level `webSearchTool` mapping. Reject unknown, deferred,
+   withdrawn, or excluded targets. For translated requests, lower a forced choice to a single-tool list with `required`. Lower
+   `allowed_tools` to its exact subset with the requested mode. Mode `none` permits no calls. Reject `extra_params` overrides
+   of `tools` or `tool_choice`. [Pinned selector parser](https://github.com/ggml-org/llama.cpp/blob/1579b0254/common/chat.cpp#L339-L384)
+   · [Override handling](https://github.com/ggml-org/llama.cpp/blob/1579b0254/tools/server/server-chat.cpp#L342-L349).
+4. **Forward and replay.** Consume only envelopes. Preserve other items and notices in order, applying existing call and result
+   conversion. Preserve parameter schemas, strictness, custom grammar, item IDs, `call_id`, arguments or custom input, and results, including
+   replay for withdrawn tools. Send `tools: []` when envelope translation leaves no tools. Restore new calls using the original
+   name, namespace, and call type. Check new calls against the restricted list before emitting them. Fail unexpected calls with
+   HTTP 502 for JSON or `response.failed` and upstream abort for SSE.
+
+The list and mappings live in request memory. Retries, restarts, and compaction use the supplied history. Mixed declarations are
+additive. Switching to a complete top-level list requires a fresh context window. Interpret the pinned default notice formats only.
+Custom notices and changes to tools called inside `functions.exec` pass through as history. [Codex request builder](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/client.rs#L1299-L1355) · [Notice formats](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/prompts/src/model_messages/incremental_tools.rs#L32-L59) · [Withdrawal fixture](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/tests/suite/snapshots/all__suite__scenarios__incremental_tools__incremental_tool_removals.snap#L18-L81).
+
+#### Acceptance Criteria
+
+- **Protocol.** JSON and SSE produce the same callable list and original call identities. Invalid requests fail before llama.cpp
+  is contacted. SSE preserves call and terminal event order and aborts upstream on disconnect.
+- **Codex round trip.** Codex 0.177.3 declares a tool only in an envelope, the bridge sends its flattened function without the
+  envelope, and Codex executes the returned call. Both sides preserve the call and result on the next request with the same
+  `call_id`. The existing [grouped MCP control](test/e2e/codex.test.ts#L442) still passes.
+- **Live inference.** llama.cpp 1.1.1 build 12977 (`1579b0254`) with `ggml-org/Qwen4-35B-A3B-GGUF:Q8_0` generates the call.
+  Codex executes it, replays the result, and answers with a value available only from the fixture. Record this run separately
+  from the synthetic upstream E2E.
+
 ## llama.cpp Requirements
 
 The upstream llama.cpp server and model must support:
@@ -73,7 +128,9 @@ namespace tools and resolves configured web-search mappings while preserving nat
 
 ## Source Layout
 
-- [src/bridge.ts](src/bridge.ts) validates tools, maps names, and translates requests and responses.
+- [src/bridge.ts](src/bridge.ts) exposes the bridge API, resolves tool choices, and translates requests and responses.
+- [src/tool-declarations.ts](src/tool-declarations.ts) validates and converts tool declarations, applies exclusions, and maps tool names.
+- [src/tool-history.ts](src/tool-history.ts) applies Codex tool declarations and notices in order and translates replayed calls and results.
 - [src/server.ts](src/server.ts) handles HTTP routes, SSE ordering and cancellation, and the optional MCP relay.
 - [src/cli.ts](src/cli.ts) starts the bridge and generates example configs.
 

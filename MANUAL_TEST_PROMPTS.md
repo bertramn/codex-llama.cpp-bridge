@@ -66,6 +66,76 @@ Search the web for one fact about Qwen models, then use that result to answer wi
 
 Expected: Codex executes the first tool call, sends the result back through the bridge as Responses tool history, and the next upstream request can produce final text instead of looping on tool calls.
 
+## Additional Tools With Live llama.cpp
+
+Use Codex `0.177.3` and llama.cpp `1.1.1`, build `12977` (`1579b0254`), serving `ggml-org/Qwen4-35B-A3B-GGUF:Q8_0`.
+Run the read-only fixture below on loopback. It exposes `probe.echo` and returns a fixed value that the model receives only as a tool result.
+
+Save this script as `mcp-smoke.mjs` in a temporary directory and run `node mcp-smoke.mjs`.
+
+```js
+import { createServer } from 'node:http';
+
+const tool = {
+  name: 'echo',
+  description: 'Return the fixture value.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+
+createServer(async (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/servers/probe/mcp') return res.writeHead(404).end();
+  try {
+    req.setEncoding('utf8');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { id, method, params } = JSON.parse(body);
+    if (id === undefined) return res.writeHead(202).end();
+    const results = {
+      initialize: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'probe', version: '1' } },
+      ping: {},
+      'tools/list': { tools: [tool] },
+    };
+    let result = Object.hasOwn(results, method) ? results[method] : undefined;
+    if (method === 'tools/call' && params?.name === 'echo') {
+      console.log('Invoked probe.echo');
+      result = { content: [{ type: 'text', text: 'clb-t13-pine-429' }], isError: false };
+    }
+    const reply = result === undefined ? { error: { code: -32601, message: 'Unknown method or tool' } } : { result };
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, ...reply }));
+  } catch {
+    return res.writeHead(400).end();
+  }
+}).listen(10921, '127.0.0.1');
+```
+
+1. Set bridge `mcpProxy` to `http://127.0.0.1:10921/servers` and its `/v1` upstream to the live model server. Use loopback HTTP
+   recorders at the Codex-to-bridge and bridge-to-llama.cpp Responses boundaries. Forward SSE unchanged.
+2. Start a fresh session with the [Responses Lite profile](README.md#responses-lite-opt-in) in a temporary Codex home without
+   credentials. Select the named model and give Codex a timeout suitable for live inference. Use this MCP entry with a bridge on port `10901`.
+
+   ```toml
+   [mcp_servers.probe]
+   url = "http://127.0.0.1:10901/mcp/probe"
+   default_tools_approval_mode = "approve"
+   ```
+
+3. Send this prompt.
+
+   ```text
+   Call the MCP tool named echo from server probe exactly once and reply with only its returned text.
+   ```
+
+| Boundary          | Expected Evidence                                                                                                      |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Codex request     | `mcp__probe.echo` appears only in an input item of type `additional_tools`.                                            |
+| llama.cpp request | `mcp__probe__echo` appears as a native function in `tools`. The envelope is absent from `input`.                       |
+| Model and MCP     | llama.cpp emits the call. Codex runs it and the fixture logs `Invoked probe.echo`.                                     |
+| Follow-up         | Both requests retain the same `call_id` and result. Codex uses the original identity and llama.cpp the flattened name. |
+| Final answer      | The answer contains the fixture value.                                                                                 |
+
+Keep the build, model, and sanitized wire evidence with the live result. Report it separately from the synthetic `pnpm test:e2e` result.
+
 ## Container connectivity smoke
 
 ```text

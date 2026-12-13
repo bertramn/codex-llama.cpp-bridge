@@ -26,6 +26,18 @@ export interface McpToolExclusion {
   tools: string[];
 }
 
+export interface ToolTransformOptions {
+  excludedMcpTools?: McpToolExclusion[] | undefined;
+  webSearchTool?: McpToolReference | undefined;
+}
+
+export type ToolKind = 'function' | 'custom';
+
+export type ToolChoiceMode = 'auto' | 'none' | 'required';
+export type FunctionToolChoice = JsonObject & { type: 'function'; name: string };
+export type UpstreamToolChoice =
+  ToolChoiceMode | FunctionToolChoice | (JsonObject & { type: 'allowed_tools'; mode: 'auto' | 'required'; tools: FunctionToolChoice[] });
+
 export interface ResponsesTool extends JsonObject {
   type?: string;
   name?: string;
@@ -54,6 +66,8 @@ export interface ResponsesResponse extends JsonObject {
   status: string;
   output: JsonObject[];
 }
+
+export type AssistantMessagePhase = 'commentary' | 'final_answer';
 
 export type ToolRegistryEntry =
   | { kind: 'client_function'; name: string }

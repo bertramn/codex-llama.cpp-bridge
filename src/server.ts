@@ -6,12 +6,21 @@ import {
   completeResponses,
   mapUpstreamOutput,
   mapUpstreamResponse,
+  prepareResponsesRequest,
   ResponsesRequestError,
-  responsesRequestForUpstream,
-  transformResponsesTools,
   UpstreamHttpError,
+  validateUpstreamToolCall,
 } from './bridge.js';
-import type { BridgeConfig, JsonObject, McpToolExclusion, ResponsesRequest, ResponsesResponse, ToolRegistry } from './types.js';
+import { isJsonObject, isJsonObjectArray } from './json.js';
+import type {
+  AssistantMessagePhase,
+  BridgeConfig,
+  JsonObject,
+  McpToolExclusion,
+  ResponsesRequest,
+  ResponsesResponse,
+  ToolRegistry,
+} from './types.js';
 
 setDefaultResultOrder('ipv4first');
 
@@ -22,10 +31,6 @@ const DEFAULT_CONFIG: BridgeConfig = {
   maxRequestBodyBytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
   upstream: { baseUrl: 'http://127.0.0.1:5656/v1' },
 };
-
-function isJsonObject(value: unknown): value is JsonObject {
-  return value != null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function upstreamUrl(baseUrl: string, path: string): URL {
   const url = new URL(baseUrl);
@@ -314,8 +319,6 @@ interface CustomCallState {
   callIds: Set<string>;
 }
 
-type AssistantMessagePhase = 'commentary' | 'final_answer';
-
 interface BufferedMessageEvent {
   event: string;
   data: JsonObject;
@@ -408,11 +411,7 @@ function parseSseBlock(block: string): { event: string; dataText: string } | und
 }
 
 async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest, config: BridgeConfig): Promise<void> {
-  const { responseTools, registry, webSearchToolName } = transformResponsesTools(body.tools ?? [], {
-    excludedMcpTools: config.excludedMcpTools,
-    webSearchTool: config.webSearchTool,
-  });
-  const upstreamBody = responsesRequestForUpstream(body, responseTools, true, registry, webSearchToolName);
+  const { upstreamBody, registry, callableAliases } = prepareResponsesRequest(body, config, true);
   const customCalls: CustomCallState = { ids: new Set(), indexes: new Set(), callIds: new Set() };
   let bufferedMessageEvents: BufferedMessageEvent[] | undefined;
   const inferredMessagePhases = new Map<string, AssistantMessagePhase>();
@@ -525,6 +524,12 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
       let eventData: JsonObject = { ...data, type: event };
 
       const item = eventItem(eventData);
+      if (callableAliases) {
+        validateUpstreamToolCall(item, callableAliases);
+        if (isJsonObject(eventData.response) && Array.isArray(eventData.response.output)) {
+          for (const output of eventData.response.output) validateUpstreamToolCall(output, callableAliases);
+        }
+      }
       if (item?.type === 'message' && typeof item.id === 'string') {
         if (item.phase === 'commentary' || item.phase === 'final_answer') inferredMessagePhases.set(item.id, item.phase);
         if (event === 'response.output_item.added') {
@@ -541,25 +546,23 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
         return false;
       }
       if (terminalEvent) {
-        if (!isJsonObject(eventData.response) || !Array.isArray(eventData.response.output)) {
+        const response = eventData.response;
+        if (!isJsonObject(response) || !Array.isArray(response.output)) {
           throw new Error('Upstream returned an invalid Responses object');
         }
-        if (eventData.response.status !== event.slice('response.'.length)) {
+        if (response.status !== event.slice('response.'.length)) {
           throw new Error('Upstream returned an inconsistent Responses terminal status');
         }
         // Validate before releasing buffered events or committing a terminal outcome.
-        mapUpstreamOutput(eventData.response.output as JsonObject[], registry);
-        if (isJsonObject(eventData.response) && Array.isArray(eventData.response.output)) {
-          let followingTool = false;
-          const outputs: unknown[] = eventData.response.output;
-          for (const output of [...outputs].reverse()) {
-            if (isJsonObject(output) && output.type === 'function_call') followingTool = true;
-            if (isJsonObject(output) && output.type === 'message' && typeof output.id === 'string') {
-              if (output.phase === 'commentary' || output.phase === 'final_answer') {
-                inferredMessagePhases.set(output.id, output.phase);
-              } else if (!inferredMessagePhases.has(output.id)) {
-                inferredMessagePhases.set(output.id, followingTool ? 'commentary' : 'final_answer');
-              }
+        if (!isJsonObjectArray(response.output)) throw new Error('Upstream returned invalid Responses output');
+        let followingTool = false;
+        for (const output of [...response.output].reverse()) {
+          if (output.type === 'function_call') followingTool = true;
+          if (output.type === 'message' && typeof output.id === 'string') {
+            if (output.phase === 'commentary' || output.phase === 'final_answer') {
+              inferredMessagePhases.set(output.id, output.phase);
+            } else if (!inferredMessagePhases.has(output.id)) {
+              inferredMessagePhases.set(output.id, followingTool ? 'commentary' : 'final_answer');
             }
           }
         }
