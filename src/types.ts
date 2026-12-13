@@ -71,6 +71,7 @@ export type AssistantMessagePhase = 'commentary' | 'final_answer';
 
 export type ToolRegistryEntry =
   | { kind: 'client_function'; name: string }
+  | { kind: 'client_search'; name: string }
   | { kind: 'client_custom'; name: string; namespace?: string }
   | { kind: 'mcp'; namespace: string; tool: string };
 

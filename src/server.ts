@@ -2,16 +2,19 @@ import { once } from 'node:events';
 import { setDefaultResultOrder } from 'node:dns';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import {
   completeResponses,
   mapUpstreamOutput,
   mapUpstreamResponse,
+  mapUpstreamToolSearchCall,
   prepareResponsesRequest,
   ResponsesRequestError,
   UpstreamHttpError,
   validateUpstreamToolCall,
 } from './bridge.js';
 import { isJsonObject, isJsonObjectArray } from './json.js';
+import { TOOL_SEARCH_ALIAS } from './tool-search.js';
 import type {
   AssistantMessagePhase,
   BridgeConfig,
@@ -319,9 +322,192 @@ interface CustomCallState {
   callIds: Set<string>;
 }
 
+interface StreamSearchCall {
+  index: number;
+  itemId?: string;
+  callId?: string;
+  completed?: JsonObject;
+}
+
+class StreamSearchCalls {
+  private readonly pendingByIndex = new Map<number, StreamSearchCall>();
+  private readonly completedByIndex = new Map<number, StreamSearchCall>();
+  private readonly otherCompletedIndexes = new Set<number>();
+  private readonly byItemId = new Map<string, StreamSearchCall>();
+  private readonly byCallId = new Map<string, StreamSearchCall>();
+  private readonly ordinaryByItemId = new Map<string, number | undefined>();
+  private readonly ordinaryByCallId = new Map<string, number | undefined>();
+  private readonly undispatched = new Set<StreamSearchCall>();
+  private firstUndispatchedIndex = Infinity;
+
+  private hasIdentity(itemId: unknown, callId: unknown): boolean {
+    return (typeof itemId === 'string' && this.byItemId.has(itemId)) || (typeof callId === 'string' && this.byCallId.has(callId));
+  }
+
+  private isSearchArgument(data: JsonObject): boolean {
+    const { output_index: index, item_id: itemId, call_id: callId } = data;
+    if (this.hasIdentity(itemId, callId)) return true;
+    if (
+      (typeof itemId === 'string' && this.ordinaryByItemId.has(itemId)) ||
+      (typeof callId === 'string' && this.ordinaryByCallId.has(callId))
+    ) {
+      return false;
+    }
+    return typeof index === 'number' && (this.pendingByIndex.has(index) || this.completedByIndex.has(index));
+  }
+
+  private remember(index: unknown, item: JsonObject, allowProvisionalMove: boolean): StreamSearchCall {
+    if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
+      throw new Error('Tool search event requires a nonnegative output_index');
+    }
+    const itemId = typeof item.id === 'string' ? item.id : undefined;
+    const callId = typeof item.call_id === 'string' ? item.call_id : undefined;
+    const itemMatch = itemId === undefined ? undefined : this.byItemId.get(itemId);
+    const callMatch = callId === undefined ? undefined : this.byCallId.get(callId);
+    const completedAtIndex = this.completedByIndex.get(index);
+    const existing = itemMatch ?? callMatch ?? completedAtIndex ?? this.pendingByIndex.get(index);
+    const call: StreamSearchCall = existing ?? { index };
+    if (
+      (itemMatch && callMatch && itemMatch !== callMatch) ||
+      (completedAtIndex && completedAtIndex !== call) ||
+      (call.index !== index && (!allowProvisionalMove || call.completed)) ||
+      (itemId !== undefined && ((call.itemId ?? itemId) !== itemId || this.ordinaryByItemId.has(itemId))) ||
+      (callId !== undefined && ((call.callId ?? callId) !== callId || this.ordinaryByCallId.has(callId)))
+    ) {
+      throw new Error('Conflicting tool search stream item identity');
+    }
+    if (itemId !== undefined) {
+      call.itemId = itemId;
+      this.byItemId.set(itemId, call);
+    }
+    if (callId !== undefined) {
+      call.callId = callId;
+      this.byCallId.set(callId, call);
+    }
+    if (!existing) {
+      this.pendingByIndex.set(index, call);
+      this.undispatched.add(call);
+      this.firstUndispatchedIndex = Math.min(this.firstUndispatchedIndex, index);
+    }
+    return call;
+  }
+
+  private refreshFirstUndispatched(): void {
+    this.firstUndispatchedIndex = Infinity;
+    for (const call of this.undispatched) this.firstUndispatchedIndex = Math.min(this.firstUndispatchedIndex, call.index);
+  }
+
+  private rememberOrdinary(index: unknown, item: JsonObject | undefined): void {
+    if (item?.type !== 'function_call') return;
+    if (typeof item.id === 'string') {
+      this.ordinaryByItemId.set(item.id, typeof index === 'number' ? index : this.ordinaryByItemId.get(item.id));
+    }
+    if (typeof item.call_id === 'string') {
+      this.ordinaryByCallId.set(item.call_id, typeof index === 'number' ? index : this.ordinaryByCallId.get(item.call_id));
+    }
+  }
+
+  private isSearch(item: JsonObject | undefined): item is JsonObject & { type: 'function_call'; name: typeof TOOL_SEARCH_ALIAS } {
+    return item?.type === 'function_call' && item.name === TOOL_SEARCH_ALIAS;
+  }
+
+  mapItemEvent(event: string, data: JsonObject, item: JsonObject | undefined): JsonObject | undefined {
+    const index = data.output_index;
+    if (event.startsWith('response.function_call_arguments.') && this.isSearchArgument(data)) return undefined;
+    if (event !== 'response.output_item.added' && event !== 'response.output_item.done') return data;
+
+    if (!this.isSearch(item)) {
+      if (this.hasIdentity(item?.id, item?.call_id) || (typeof index === 'number' && this.completedByIndex.has(index))) {
+        throw new Error('Conflicting tool search stream item identity');
+      }
+      if (event === 'response.output_item.done' && item && typeof index === 'number') this.otherCompletedIndexes.add(index);
+      this.rememberOrdinary(index, item);
+      return data;
+    }
+    if (event === 'response.output_item.done' && typeof index === 'number' && this.otherCompletedIndexes.has(index)) {
+      throw new Error('Conflicting tool search stream item identity');
+    }
+    const call = this.remember(index, item, event === 'response.output_item.done');
+    if (event === 'response.output_item.added') return undefined;
+
+    const completed = mapUpstreamToolSearchCall(item, call.itemId);
+    if (call.completed) {
+      if (!isDeepStrictEqual(call.completed, completed)) throw new Error('Conflicting tool search completion');
+      return undefined;
+    }
+    // llama.cpp can add text after starting a tool and shift its final output index.
+    this.pendingByIndex.delete(call.index);
+    if (typeof index === 'number' && index !== call.index) {
+      call.index = index;
+      this.refreshFirstUndispatched();
+    }
+    call.completed = completed;
+    this.completedByIndex.set(call.index, call);
+    return { ...data, item: completed };
+  }
+
+  toolEventIndex(event: string, data: JsonObject): number | undefined {
+    if (event.startsWith('response.function_call_arguments.')) {
+      const itemIndex = typeof data.item_id === 'string' ? this.ordinaryByItemId.get(data.item_id) : undefined;
+      const callIndex = typeof data.call_id === 'string' ? this.ordinaryByCallId.get(data.call_id) : undefined;
+      return typeof data.output_index === 'number' ? data.output_index : (itemIndex ?? callIndex);
+    }
+    if (event === 'response.output_item.added' || event === 'response.output_item.done') {
+      const type = eventItem(data)?.type;
+      if ((type === 'function_call' || type === 'tool_search_call') && typeof data.output_index === 'number') return data.output_index;
+    }
+  }
+
+  waitingForEarlierSearch(index: number): boolean {
+    return this.firstUndispatchedIndex < index;
+  }
+
+  markDispatched(index: number): void {
+    const call = this.completedByIndex.get(index);
+    if (!call) return;
+    this.undispatched.delete(call);
+    if (index === this.firstUndispatchedIndex) this.refreshFirstUndispatched();
+  }
+
+  mapResponseOutput(output: JsonObject[], terminalEvent: string | undefined): JsonObject[] {
+    const successful = terminalEvent === 'response.completed';
+    const mapped: JsonObject[] = [];
+    for (const [index, item] of output.entries()) {
+      if (!this.isSearch(item)) {
+        if (this.hasIdentity(item.id, item.call_id) || this.completedByIndex.has(index)) {
+          throw new Error('Conflicting tool search response snapshot');
+        }
+        this.rememberOrdinary(index, item);
+        mapped.push(item);
+        continue;
+      }
+      const { completed, itemId } = this.remember(index, item, !successful);
+      if (!completed) {
+        if (successful) throw new Error('Tool search is missing a completed output item event');
+        continue;
+      }
+      if (terminalEvent && !isDeepStrictEqual(completed, mapUpstreamToolSearchCall(item, itemId))) {
+        throw new Error('Conflicting tool search response snapshot');
+      }
+      mapped.push(completed);
+    }
+    if (successful) {
+      if (this.pendingByIndex.size) throw new Error('Incomplete tool search in the successful response');
+      for (const index of this.completedByIndex.keys()) {
+        if (!output[index]) throw new Error('Missing tool search in the successful response');
+      }
+    }
+    return mapped;
+  }
+}
+
 interface BufferedMessageEvent {
   event: string;
   data: JsonObject;
+}
+
+interface BufferedToolEvent extends BufferedMessageEvent {
+  index: number;
 }
 
 function withAssistantMessagePhase(data: JsonObject, phase: AssistantMessagePhase, phases: Map<string, AssistantMessagePhase>): JsonObject {
@@ -375,7 +561,7 @@ function transformStreamEvent(
 
   if (event === 'response.output_item.done') {
     const item = eventItem(data);
-    if (item && isCustomCallEvent(data, customCalls)) {
+    if (item?.type === 'function_call' && isCustomCallEvent(data, customCalls)) {
       const mapped = mappedEventItem(data, registry);
       forgetCustomCall(data, item, customCalls);
       return [
@@ -413,6 +599,7 @@ function parseSseBlock(block: string): { event: string; dataText: string } | und
 async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest, config: BridgeConfig): Promise<void> {
   const { upstreamBody, registry, callableAliases } = prepareResponsesRequest(body, config, true);
   const customCalls: CustomCallState = { ids: new Set(), indexes: new Set(), callIds: new Set() };
+  const searchCalls = registry.get(TOOL_SEARCH_ALIAS)?.kind === 'client_search' ? new StreamSearchCalls() : undefined;
   let bufferedMessageEvents: BufferedMessageEvent[] | undefined;
   const inferredMessagePhases = new Map<string, AssistantMessagePhase>();
   const openMessages = new Set<string>();
@@ -454,10 +641,35 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
     let pending = '';
     let previousCarriageReturn = false;
     let downstreamBackpressured = false;
-    const emitEvent = (event: string, data: JsonObject): void => {
+    const emitDirect = (event: string, data: JsonObject): void => {
       for (const transformed of transformStreamEvent(event, data, registry, customCalls)) {
         transformed.data.sequence_number = sequenceNumber++;
         if (!writeSseEvent(res, transformed.event, transformed.data)) downstreamBackpressured = true;
+      }
+    };
+    const bufferedToolEvents: BufferedToolEvent[] = [];
+    const emitBufferedTools = (close: boolean): void => {
+      if (!bufferedToolEvents.length) return;
+      bufferedToolEvents.sort((a, b) => a.index - b.index);
+      let released = 0;
+      for (const { event, data, index } of bufferedToolEvents) {
+        if (!close && searchCalls?.waitingForEarlierSearch(index)) break;
+        emitDirect(event, data);
+        if (eventItem(data)?.type === 'tool_search_call') searchCalls?.markDispatched(index);
+        released++;
+      }
+      bufferedToolEvents.splice(0, released);
+    };
+    const emitEvent = (event: string, data: JsonObject): void => {
+      const index = searchCalls?.toolEventIndex(event, data);
+      if (index !== undefined && searchCalls?.waitingForEarlierSearch(index)) {
+        bufferedToolEvents.push({ event, data, index });
+        return;
+      }
+      emitDirect(event, data);
+      if (index !== undefined && eventItem(data)?.type === 'tool_search_call') {
+        searchCalls?.markDispatched(index);
+        emitBufferedTools(false);
       }
     };
     const waitForDownstream = async (): Promise<void> => {
@@ -490,6 +702,7 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
       }
       for (const buffered of bufferedMessageEvents) {
         const item = eventItem(buffered.data);
+        if (item?.type === 'tool_search_call' && openMessages.size > 0) continue;
         if (item?.type === 'message' && typeof item.id === 'string' && !inferredMessagePhases.has(item.id)) {
           inferredMessagePhases.set(item.id, phase);
         }
@@ -500,6 +713,7 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
     };
     flushBufferedMessageOnFailure = () => {
       emitBufferedMessage(bufferedToolSeen ? 'commentary' : 'final_answer');
+      emitBufferedTools(true);
     };
     waitForDownstreamOnFailure = waitForDownstream;
     const emitBlock = (block: string): boolean => {
@@ -530,6 +744,30 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
           for (const output of eventData.response.output) validateUpstreamToolCall(output, callableAliases);
         }
       }
+      const terminalEvent = event === 'response.completed' || event === 'response.failed' || event === 'response.incomplete';
+      const response = eventData.response;
+      let terminalOutput: JsonObject[] | undefined;
+      if (terminalEvent) {
+        if (!isJsonObject(response) || !Array.isArray(response.output)) {
+          throw new Error('Upstream returned an invalid Responses object');
+        }
+        if (response.status !== event.slice('response.'.length)) {
+          throw new Error('Upstream returned an inconsistent Responses terminal status');
+        }
+        if (!isJsonObjectArray(response.output)) throw new Error('Upstream returned invalid Responses output');
+        terminalOutput = response.output;
+      }
+      if (
+        searchCalls &&
+        (terminalEvent || event === 'response.created' || event === 'response.in_progress') &&
+        isJsonObject(response) &&
+        isJsonObjectArray(response.output)
+      ) {
+        const output = searchCalls.mapResponseOutput(response.output, terminalEvent ? event : undefined);
+        if (terminalEvent) terminalOutput = output;
+        eventData = { ...eventData, response: { ...response, output } };
+      }
+
       if (item?.type === 'message' && typeof item.id === 'string') {
         if (item.phase === 'commentary' || item.phase === 'final_answer') inferredMessagePhases.set(item.id, item.phase);
         if (event === 'response.output_item.added') {
@@ -538,26 +776,29 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
         }
         if (event === 'response.output_item.done') openMessages.delete(item.id);
       }
-      const terminalEvent = event === 'response.completed' || event === 'response.failed' || event === 'response.incomplete';
+      const translatedEventData = searchCalls ? searchCalls.mapItemEvent(event, eventData, item) : eventData;
       if (bufferedMessageEvents && !terminalEvent) {
-        bufferedMessageEvents.push({ event, data: eventData });
-        if (event === 'response.output_item.added' && item?.type === 'function_call') bufferedToolSeen = true;
+        if (translatedEventData) bufferedMessageEvents.push({ event, data: translatedEventData });
+        if (
+          (event === 'response.output_item.added' && item?.type === 'function_call') ||
+          (translatedEventData && eventItem(translatedEventData)?.type === 'tool_search_call')
+        ) {
+          bufferedToolSeen = true;
+        }
         if (bufferedToolSeen && openMessages.size === 0) emitBufferedMessage('commentary');
         return false;
       }
-      if (terminalEvent) {
-        const response = eventData.response;
-        if (!isJsonObject(response) || !Array.isArray(response.output)) {
-          throw new Error('Upstream returned an invalid Responses object');
+      if (terminalOutput) {
+        if (
+          event === 'response.completed' &&
+          openMessages.size > 0 &&
+          bufferedMessageEvents?.some((buffered) => eventItem(buffered.data)?.type === 'tool_search_call')
+        ) {
+          throw new Error('Assistant message did not finish before a tool search completion');
         }
-        if (response.status !== event.slice('response.'.length)) {
-          throw new Error('Upstream returned an inconsistent Responses terminal status');
-        }
-        // Validate before releasing buffered events or committing a terminal outcome.
-        if (!isJsonObjectArray(response.output)) throw new Error('Upstream returned invalid Responses output');
         let followingTool = false;
-        for (const output of [...response.output].reverse()) {
-          if (output.type === 'function_call') followingTool = true;
+        for (const output of [...terminalOutput].reverse()) {
+          if (output.type === 'function_call' || output.type === 'tool_search_call') followingTool = true;
           if (output.type === 'message' && typeof output.id === 'string') {
             if (output.phase === 'commentary' || output.phase === 'final_answer') {
               inferredMessagePhases.set(output.id, output.phase);
@@ -568,9 +809,12 @@ async function streamResponsesNative(res: ServerResponse, body: ResponsesRequest
         }
         const phase = bufferedToolSeen ? 'commentary' : 'final_answer';
         emitBufferedMessage(phase);
+        emitBufferedTools(true);
         eventData = withAssistantMessagePhase(eventData, phase, inferredMessagePhases);
+        emitEvent(event, eventData);
+      } else if (translatedEventData) {
+        emitEvent(event, translatedEventData);
       }
-      emitEvent(event, eventData);
       return terminalEvent;
     };
 

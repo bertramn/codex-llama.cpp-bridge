@@ -1,4 +1,5 @@
-import { stringFromUnknown } from './json.js';
+import { isJsonObject, stringFromUnknown } from './json.js';
+import { TOOL_SEARCH_ALIAS } from './tool-search.js';
 import type { JsonObject, McpToolExclusion, ResponsesTool, ToolRegistry, ToolRegistryEntry, ToolTransformOptions } from './types.js';
 
 export class ResponsesRequestError extends Error {}
@@ -55,16 +56,7 @@ function customTool(tool: ResponsesTool): ResponsesTool {
   );
 }
 
-function addTool(responseTools: ResponsesTool[], registry: ToolRegistry, tool: ResponsesTool, entry?: ToolRegistryEntry): void {
-  const name = stringFromUnknown(tool.name);
-  if (responseTools.some((existing) => existing.name === name)) {
-    throw new ResponsesRequestError(`Transformed tool name collision: ${name}`);
-  }
-  responseTools.push(tool);
-  if (entry) registry.set(name, entry);
-}
-
-function isExcludedMcpTool(namespaceName: string, toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
+export function isExcludedMcpTool(namespaceName: string, toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
   const sanitizedNamespace = sanitizeToolName(namespaceName, 'namespace');
   const sanitizedTool = sanitizeToolName(toolName, 'tool');
   const fullName = namespaceToolName(sanitizedNamespace, sanitizedTool);
@@ -77,7 +69,7 @@ function isExcludedMcpTool(namespaceName: string, toolName: unknown, excludedMcp
   });
 }
 
-function isExcludedFlatMcpTool(toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
+export function isExcludedFlatMcpTool(toolName: unknown, excludedMcpTools: McpToolExclusion[] = []): boolean {
   const name = sanitizeToolName(toolName, 'function');
   return excludedMcpTools.some((exclusion) => {
     const prefix = `${sanitizeToolName(exclusion.namespace, 'namespace')}__`;
@@ -130,6 +122,12 @@ export function validateResponsesTools(value: unknown, location = 'tools', inNam
         throw new ResponsesRequestError(`${field}.name must be a non-empty string`);
       }
     }
+    if (type === 'tool_search') {
+      if (tool.execution !== 'client') throw new ResponsesRequestError(`${field}.execution must be "client" for tool_search`);
+      if (Object.hasOwn(tool, 'name')) throw new ResponsesRequestError(`${field}.name is unsupported for tool_search`);
+      if (typeof tool.description !== 'string') throw new ResponsesRequestError(`${field}.description must be a string for tool_search`);
+      if (!isJsonObject(tool.parameters)) throw new ResponsesRequestError(`${field}.parameters must be an object for tool_search`);
+    }
     if (type === 'namespace') validateResponsesTools(tool.tools, `${field}.tools`, true);
   }
 }
@@ -141,7 +139,16 @@ export function transformResponsesTools(
   validateResponsesTools(tools);
   const responseTools: ResponsesTool[] = [];
   const registry: ToolRegistry = new Map();
+  const aliases = new Set<string>();
   let hostedSearchRequested = false;
+
+  const addTool = (tool: ResponsesTool, entry?: ToolRegistryEntry): void => {
+    const name = stringFromUnknown(tool.name);
+    if (aliases.has(name)) throw new ResponsesRequestError(`Transformed tool name collision: ${name}`);
+    aliases.add(name);
+    responseTools.push(tool);
+    if (entry) registry.set(name, entry);
+  };
 
   for (const tool of tools) {
     if (tool.type === 'web_search' || tool.type === 'web_search_preview') {
@@ -152,19 +159,19 @@ export function transformResponsesTools(
       if (isExcludedFlatMcpTool(tool.name, options.excludedMcpTools)) continue;
       const originalName = stringFromUnknown(tool.name) || 'function';
       const converted = functionTool(tool);
-      addTool(
-        responseTools,
-        registry,
-        converted,
-        converted.name === originalName ? undefined : { kind: 'client_function', name: originalName },
-      );
+      addTool(converted, converted.name === originalName ? undefined : { kind: 'client_function', name: originalName });
+      continue;
+    }
+
+    if (tool.type === 'tool_search') {
+      addTool(functionTool({ ...tool, name: TOOL_SEARCH_ALIAS }), { kind: 'client_search', name: TOOL_SEARCH_ALIAS });
       continue;
     }
 
     if (tool.type === 'custom') {
       const converted = customTool(tool);
       const originalName = stringFromUnknown(tool.name) || 'custom_tool';
-      addTool(responseTools, registry, converted, {
+      addTool(converted, {
         kind: 'client_custom',
         name: originalName,
       });
@@ -181,8 +188,6 @@ export function transformResponsesTools(
         const described = { ...nested, description: [tool.description, nested.description].filter(Boolean).join('\n\n') };
         const converted = nested.type === 'custom' ? customTool(described) : functionTool(described);
         addTool(
-          responseTools,
-          registry,
           { ...converted, name },
           nested.type === 'custom'
             ? { kind: 'client_custom', namespace: originalNamespace, name: originalToolName }

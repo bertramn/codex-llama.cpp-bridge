@@ -1,6 +1,7 @@
 import { isJsonObject, isJsonObjectArray, stringFromUnknown } from './json.js';
 import { ResponsesRequestError, transformResponsesTools, unsupportedToolError } from './tool-declarations.js';
 import { resolveToolHistory, responsesInputForUpstream } from './tool-history.js';
+import { parseToolSearchArguments, reviveExactSearchLimit, TOOL_SEARCH_ALIAS } from './tool-search.js';
 import type {
   BridgeConfig,
   FunctionToolChoice,
@@ -29,13 +30,18 @@ function parseJsonObject(value: unknown): JsonObject {
 
 function functionChoiceForUpstream(
   choice: JsonObject,
-  responseTools: ResponsesTool[],
-  registry: ToolRegistry,
+  aliasesByIdentity: ReadonlyMap<string, string>,
   webSearchToolName: string | undefined,
 ): FunctionToolChoice {
   if (choice.type === 'web_search' || choice.type === 'web_search_preview') {
-    if (!webSearchToolName || !responseTools.some((tool) => tool.name === webSearchToolName)) throw unsupportedToolError(choice.type);
+    if (!webSearchToolName) throw unsupportedToolError(choice.type);
     return { type: 'function', name: webSearchToolName };
+  }
+  if (choice.type === 'tool_search') {
+    if (!aliasesByIdentity.has(TOOL_SEARCH_ALIAS) || choice.name !== undefined || choice.namespace !== undefined) {
+      throw new ResponsesRequestError('tool_choice references an unavailable tool_search');
+    }
+    return { type: 'function', name: TOOL_SEARCH_ALIAS };
   }
   if (choice.type !== 'function' && choice.type !== 'custom') throw unsupportedToolError(choice.type);
   if (typeof choice.name !== 'string' || choice.name.trim().length === 0) {
@@ -45,20 +51,9 @@ function functionChoiceForUpstream(
     throw new ResponsesRequestError('tool_choice.namespace must be a non-empty string');
   }
 
-  const namespace = stringFromUnknown(choice.namespace);
-  const transformedName =
-    [...registry].find(([, entry]) => {
-      if (entry.kind === 'client_function') {
-        return choice.type === 'function' && !namespace && entry.name === choice.name;
-      }
-      if (entry.kind === 'client_custom')
-        return choice.type === 'custom' && (entry.namespace ?? '') === namespace && entry.name === choice.name;
-      return choice.type === 'function' && entry.namespace === namespace && entry.tool === choice.name;
-    })?.[0] ??
-    (choice.type === 'function' && !namespace && !registry.has(choice.name) && responseTools.some((tool) => tool.name === choice.name)
-      ? choice.name
-      : undefined);
-  if (!transformedName || !responseTools.some((tool) => tool.name === transformedName)) {
+  const namespace = choice.namespace;
+  const transformedName = aliasesByIdentity.get(JSON.stringify([choice.type, namespace ?? null, choice.name]));
+  if (transformedName === undefined) {
     throw new ResponsesRequestError(`tool_choice references an unavailable tool: ${namespace ? `${namespace}.` : ''}${choice.name}`);
   }
   const transformed: FunctionToolChoice = { ...choice, type: 'function', name: transformedName };
@@ -81,7 +76,22 @@ function toolChoiceForUpstream(
   if (!isJsonObject(choice)) {
     throw new ResponsesRequestError('tool_choice must be "auto", "none", "required", or a tool choice object');
   }
-  if (choice.type !== 'allowed_tools') return functionChoiceForUpstream(choice, responseTools, registry, webSearchToolName);
+  const aliasesByIdentity = new Map<string, string>();
+  let hostedAlias: string | undefined;
+  for (const tool of responseTools) {
+    if (tool.name === undefined) continue;
+    const alias = tool.name;
+    if (alias === webSearchToolName) hostedAlias = alias;
+    const entry = registry.get(alias);
+    if (entry?.kind === 'client_search') aliasesByIdentity.set(TOOL_SEARCH_ALIAS, alias);
+    else {
+      const type = entry?.kind === 'client_custom' ? 'custom' : 'function';
+      const namespace = entry?.kind === 'client_custom' || entry?.kind === 'mcp' ? entry.namespace : undefined;
+      const name = entry?.kind === 'mcp' ? entry.tool : (entry?.name ?? alias);
+      aliasesByIdentity.set(JSON.stringify([type, namespace ?? null, name]), alias);
+    }
+  }
+  if (choice.type !== 'allowed_tools') return functionChoiceForUpstream(choice, aliasesByIdentity, hostedAlias);
 
   const { mode, tools } = choice;
   if ((mode !== 'auto' && mode !== 'required') || !Array.isArray(tools) || tools.length === 0) {
@@ -96,7 +106,7 @@ function toolChoiceForUpstream(
       if ((entry.type === 'function' || entry.type === 'custom') && (typeof entry.name !== 'string' || entry.name.length === 0)) {
         throw new ResponsesRequestError('allowed_tools entries require a non-empty tool name');
       }
-      return functionChoiceForUpstream(entry, responseTools, registry, webSearchToolName);
+      return functionChoiceForUpstream(entry, aliasesByIdentity, hostedAlias);
     }),
   };
 }
@@ -116,17 +126,18 @@ export function prepareResponsesRequest(
   options: ToolTransformOptions,
   stream: boolean,
 ): { upstreamBody: ResponsesRequest; registry: ToolRegistry; callableAliases?: ReadonlySet<string> } {
-  const history = resolveToolHistory(request, options);
+  const { history, clientMetadata } = resolveToolHistory(request, options);
+  const upstreamRequest = clientMetadata ? { ...request, client_metadata: clientMetadata } : request;
   if (!history) {
     const { responseTools, registry, webSearchToolName } = transformResponsesTools(request.tools ?? [], options);
-    return { upstreamBody: responsesRequestForUpstream(request, responseTools, stream, registry, webSearchToolName), registry };
+    return { upstreamBody: responsesRequestForUpstream(upstreamRequest, responseTools, stream, registry, webSearchToolName), registry };
   }
-  const { input, includeTools, responseTools, registry, webSearchToolName } = history;
+  const { input, includeTools, responseTools, registry, webSearchToolName, resultAliases } = history;
   const choice = toolChoiceForUpstream(request.tool_choice, responseTools, registry, webSearchToolName);
   const { tools: selectedTools, mode } = selectUpstreamTools(responseTools, choice);
-  const upstreamInput = responsesInputForUpstream(input);
-  const upstreamBody = upstreamRequestBody(request, upstreamInput, stream, includeTools ? selectedTools : undefined, mode);
   const callableAliases = new Set(mode === 'none' ? [] : selectedTools.map((tool) => stringFromUnknown(tool.name)));
+  const upstreamInput = responsesInputForUpstream(input, { resultAliases, callableAliases });
+  const upstreamBody = upstreamRequestBody(upstreamRequest, upstreamInput, stream, includeTools ? selectedTools : undefined, mode);
   return { upstreamBody, registry, callableAliases };
 }
 
@@ -164,8 +175,42 @@ function upstreamRequestBody(
   };
 }
 
+export function mapUpstreamToolSearchCall(item: JsonObject, addedItemId?: string): JsonObject {
+  const { id = addedItemId, call_id: callId } = item;
+  if (typeof callId !== 'string' || callId.trim().length === 0) {
+    throw new UpstreamHttpError(502, 'Tool search call requires a non-empty call_id');
+  }
+  if (id !== undefined && typeof id !== 'string') throw new UpstreamHttpError(502, 'Tool search item id must be a string');
+  if (item.status !== undefined && item.status !== 'completed') {
+    throw new UpstreamHttpError(502, 'Tool search call item is not completed');
+  }
+
+  if (typeof item.arguments !== 'string') throw new UpstreamHttpError(502, 'Tool search call arguments must be a JSON object string');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(item.arguments, reviveExactSearchLimit) as unknown;
+  } catch {
+    throw new UpstreamHttpError(502, 'Tool search call arguments must be a JSON object string');
+  }
+  const args = parseToolSearchArguments(parsed);
+  if (!args) throw new UpstreamHttpError(502, 'Invalid tool search call arguments');
+
+  return {
+    type: 'tool_search_call',
+    execution: 'client',
+    status: 'completed',
+    call_id: callId,
+    ...(id === undefined ? {} : { id }),
+    arguments: args,
+  };
+}
+
 export function mapUpstreamOutput(output: JsonObject[] = [], registry: ToolRegistry): JsonObject[] {
   if (!isJsonObjectArray(output)) throw new Error('Upstream returned invalid Responses output');
+  const callIdentities =
+    registry.get(TOOL_SEARCH_ALIAS)?.kind === 'client_search'
+      ? { id: new Map<string, boolean>(), call_id: new Map<string, boolean>() }
+      : undefined;
   return output.map((item) => {
     if (item.type === 'reasoning' && (!Array.isArray(item.summary) || item.summary.length === 0) && Array.isArray(item.content)) {
       const text = item.content
@@ -177,6 +222,19 @@ export function mapUpstreamOutput(output: JsonObject[] = [], registry: ToolRegis
     if (item.type !== 'function_call') return item;
     const name = stringFromUnknown(item.name);
     const metadata = registry.get(name);
+    const search = metadata?.kind === 'client_search';
+    if (callIdentities) {
+      for (const field of ['id', 'call_id'] as const) {
+        const identity = item[field];
+        if (typeof identity !== 'string') continue;
+        const previousSearch = callIdentities[field].get(identity);
+        if (previousSearch !== undefined && (search || previousSearch)) {
+          throw new UpstreamHttpError(502, `Tool search ${field} conflicts with another tool call`);
+        }
+        callIdentities[field].set(identity, search);
+      }
+    }
+    if (search) return mapUpstreamToolSearchCall(item);
     if (metadata?.kind === 'client_function') {
       return { ...item, name: metadata.name };
     }

@@ -292,6 +292,835 @@ describe('additional tools over HTTP', () => {
   });
 });
 
+describe('client tool search over HTTP', () => {
+  const declaration = {
+    type: 'tool_search',
+    execution: 'client',
+    description: 'Search for deferred tools.',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string' }, limit: { type: 'number' } },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  };
+  const namespace = 'mcp__files';
+  const member = { type: 'function', name: 'lookup', defer_loading: true, parameters: { type: 'object' } };
+  const memberAlias = 'mcp__files__lookup';
+  const group = { type: 'namespace', name: namespace, tools: [member] };
+  const inventory = { [namespace]: { name: namespace, functions: { lookup: { name: 'lookup', direct: false, deferred: true } } } };
+  const metadata = (namespaces: unknown = inventory) => ({ 'x-codex-turn-metadata': JSON.stringify({ tool_namespaces_info: namespaces }) });
+  const searchCall = {
+    type: 'tool_search_call',
+    id: 'search_call_item',
+    call_id: 'search_call',
+    execution: 'client',
+    status: 'completed',
+    arguments: { query: 'find fixture' },
+  };
+  const searchOutput = {
+    type: 'tool_search_output',
+    id: 'search_output_item',
+    call_id: searchCall.call_id,
+    execution: 'client',
+    status: 'completed',
+    tools: [group],
+  };
+  const nativeSearch = {
+    type: 'function_call',
+    id: 'search_native_item',
+    call_id: 'search_native_call',
+    name: 'tool_search',
+    arguments: '{"query":" find fixture ","limit":2}',
+    status: 'completed',
+  };
+  const answeredSearch = {
+    type: 'tool_search_call',
+    id: nativeSearch.id,
+    call_id: nativeSearch.call_id,
+    arguments: { query: ' find fixture ', limit: 2 },
+    execution: 'client',
+    status: 'completed',
+  };
+  const searchBody = (stream: boolean, extra: JsonObject = {}): JsonObject => ({
+    model: 'qwen',
+    stream,
+    tools: [declaration],
+    client_metadata: metadata(),
+    ...extra,
+  });
+  const done = (item: JsonObject = nativeSearch, index = 0): JsonObject => ({
+    type: 'response.output_item.done',
+    output_index: index,
+    item,
+  });
+  const added = (item: JsonObject = nativeSearch, index = 0): JsonObject => ({
+    type: 'response.output_item.added',
+    output_index: index,
+    item: { ...item, status: 'in_progress', arguments: '' },
+  });
+  const terminal = (status: string, ...output: JsonObject[]): JsonObject => ({
+    type: `response.${status}`,
+    response: { id: 'resp_fixture', object: 'response', model: 'qwen', status, output },
+  });
+  const submit = (port: number, body: JsonObject, headers: Record<string, string> = {}): Promise<HttpResult> =>
+    request(port, 'POST', '/v1/responses', JSON.stringify(body), { 'content-type': 'application/json', ...headers });
+
+  async function expectRejectedSearchRequests(
+    stream: boolean,
+    cases: { label: string; body: JsonObject; headers?: Record<string, string> }[],
+    options: Partial<BridgeConfig> = {},
+  ): Promise<void> {
+    mockFetch(() => Response.json({ status: 'completed', output: [] }));
+    await withBridge(bridgeConfig(options), async (port) => {
+      for (const { label, body, headers } of cases) {
+        const result = await submit(port, searchBody(stream, body), headers);
+        expect(result.status, label).toBe(400);
+        expect(result.headers['content-type'], label).toContain('application/json');
+        expect(JSON.parse(result.text) as unknown, label).toMatchObject({ error: { message: expect.any(String) as unknown } });
+        expect(globalThis.fetch, label).not.toHaveBeenCalled();
+      }
+    });
+  }
+
+  it.each([false, true])('T15 blocks a deferred tool before a matched result (stream=%s)', async (stream) => {
+    const prematureCall = { ...nativeSearch, name: memberAlias, arguments: '{}' };
+    await withBridge(bridgeConfig(), async (port) => {
+      for (const tools of [[declaration], [declaration, group]]) {
+        for (const attempt of [false, true]) {
+          let upstream: JsonObject | undefined;
+          let signal: AbortSignal | undefined;
+          mockFetch((_url, init) => {
+            if (typeof init?.body !== 'string') throw new Error('Expected an upstream request body');
+            upstream = JSON.parse(init.body) as JsonObject;
+            signal = init.signal ?? undefined;
+            const call = attempt ? prematureCall : nativeSearch;
+            return stream ? sse([done(call), terminal('completed', call)]) : Response.json({ status: 'completed', output: [call] });
+          });
+          const result = await submit(port, searchBody(stream, { tools }));
+          expect(upstream?.tools).toMatchObject([{ type: 'function', name: 'tool_search' }]);
+          if (!attempt) {
+            expect(result.status).toBe(200);
+            if (stream) expect(sseEvents(result.text)[0]?.item).toEqual(answeredSearch);
+            else expect(JSON.parse(result.text) as unknown).toMatchObject({ output: [answeredSearch] });
+          } else if (stream) {
+            expect(sseEvents(result.text).map(({ type }) => type)).toEqual(['response.failed']);
+            expect(signal?.aborted).toBe(true);
+          } else {
+            expect(result.status).toBe(502);
+            expect(JSON.parse(result.text) as unknown).not.toHaveProperty('output');
+          }
+        }
+      }
+    });
+  });
+
+  it.each([false, true])('T24 rejects excluded, withdrawn and wrongly typed selectors before upstream (stream=%s)', async (stream) => {
+    const withdraw = {
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'The following tools are no longer available. Do not call them:\n- tool_search' }],
+    };
+    const excluded = { type: 'function', namespace, name: member.name };
+    const options = { excludedMcpTools: [{ namespace, tools: [member.name] }] };
+    await expectRejectedSearchRequests(
+      stream,
+      [
+        { label: 'excluded member', body: { input: [searchCall, searchOutput], tool_choice: excluded } },
+        {
+          label: 'excluded member in allowed tools',
+          body: { input: [searchCall, searchOutput], tool_choice: { type: 'allowed_tools', mode: 'auto', tools: [excluded] } },
+        },
+        { label: 'withdrawn search', body: { input: [searchCall, searchOutput, withdraw], tool_choice: { type: 'tool_search' } } },
+        { label: 'ordinary function choice for search', body: { tool_choice: { type: 'function', name: 'tool_search' } } },
+      ],
+      options,
+    );
+  });
+
+  it.each([false, true])('T24 blocks excluded discovered calls and blocks dispatch in none mode (stream=%s)', async (stream) => {
+    const excludedCall = { ...nativeSearch, name: memberAlias, arguments: '{}' };
+    await withBridge(bridgeConfig({ excludedMcpTools: [{ namespace, tools: [member.name] }] }), async (port) => {
+      for (const [call, tool_choice] of [
+        [excludedCall, 'auto'],
+        [nativeSearch, 'none'],
+      ] as const) {
+        let signal: AbortSignal | undefined;
+        mockFetch((_url, init) => {
+          signal = init?.signal ?? undefined;
+          return stream ? sse([done(call), terminal('completed', call)]) : Response.json({ status: 'completed', output: [call] });
+        });
+        const result = await submit(port, searchBody(stream, { input: [searchCall, searchOutput], tool_choice }));
+        if (stream) {
+          expect(sseEvents(result.text).map(({ type }) => type)).toEqual(['response.failed']);
+          expect(signal?.aborted).toBe(true);
+        } else {
+          expect(result.status).toBe(502);
+          expect(JSON.parse(result.text) as unknown).not.toHaveProperty('output');
+        }
+      }
+    });
+  });
+
+  it.each([false, true])('T25 reserves the search alias in declarations and replay (stream=%s)', async (stream) => {
+    const ordinary = { type: 'function', name: 'tool_search' };
+    const collidingAlias = { type: 'function', name: 'tool.search' };
+    const prior = { type: 'function_call', name: 'tool.search', call_id: 'ordinary_call', arguments: '{}' };
+    await expectRejectedSearchRequests(stream, [
+      { label: 'search declaration and ordinary declaration', body: { tools: [declaration, ordinary] } },
+      { label: 'search declaration and aliased ordinary declaration', body: { tools: [declaration, collidingAlias] } },
+      { label: 'search declaration and prior ordinary call', body: { input: [prior] } },
+      { label: 'search history and ordinary declaration', body: { tools: [ordinary], input: [searchCall, searchOutput] } },
+      { label: 'search history and prior ordinary call', body: { tools: [], input: [prior, searchCall, searchOutput] } },
+    ]);
+
+    const call = { ...nativeSearch, arguments: '{}' };
+    mockFetch(() =>
+      stream ? sse([added(call), done(call), terminal('completed', call)]) : Response.json({ status: 'completed', output: [call] }),
+    );
+    await withBridge(bridgeConfig(), async (port) => {
+      const result = await submit(port, { model: 'qwen', stream, tools: [ordinary] });
+      expect(result.status).toBe(200);
+      if (stream)
+        expect(
+          sseEvents(result.text)
+            .filter(({ type }) => type === 'response.output_item.done')
+            .map(({ item }) => item),
+        ).toEqual([call]);
+      else expect(JSON.parse(result.text) as unknown).toMatchObject({ output: [call] });
+    });
+  });
+
+  it.each([false, true])('T26 rejects malformed search pairs before upstream (stream=%s)', async (stream) => {
+    await expectRejectedSearchRequests(stream, [
+      { label: 'call without output', body: { input: [searchCall] } },
+      { label: 'output without call', body: { input: [searchOutput] } },
+      { label: 'duplicate call', body: { input: [searchCall, searchCall, searchOutput] } },
+      { label: 'duplicate output', body: { input: [searchCall, searchOutput, searchOutput] } },
+      { label: 'output before call', body: { input: [searchOutput, searchCall] } },
+      { label: 'unfinished output', body: { input: [searchCall, { ...searchOutput, status: 'in_progress' }] } },
+      {
+        label: 'call ID shared with preceding function call',
+        body: {
+          input: [{ type: 'function_call', call_id: searchCall.call_id, name: 'status', arguments: '{}' }, searchCall, searchOutput],
+        },
+      },
+      {
+        label: 'call ID shared with subsequent custom call',
+        body: { input: [searchCall, searchOutput, { type: 'custom_tool_call', call_id: searchCall.call_id, name: 'status', input: '' }] },
+      },
+      {
+        label: 'call ID shared with a preceding ordinary function output',
+        body: {
+          input: [{ type: 'function_call_output', call_id: searchCall.call_id, output: 'ordinary result' }, searchCall, searchOutput],
+        },
+      },
+      {
+        label: 'call ID shared with a subsequent ordinary custom output',
+        body: {
+          input: [searchCall, searchOutput, { type: 'custom_tool_call_output', call_id: searchCall.call_id, output: 'ordinary result' }],
+        },
+      },
+    ]);
+  });
+
+  it.each([false, true])('T27 rejects absent and invalid inventory before upstream (stream=%s)', async (stream) => {
+    const metadataHeader = 'x-codex-turn-metadata';
+    await expectRejectedSearchRequests(stream, [
+      { label: 'no inventory', body: { client_metadata: undefined } },
+      { label: 'header only', body: { client_metadata: undefined }, headers: metadata() },
+      { label: 'metadata field is not an object', body: { client_metadata: [] } },
+      { label: 'turn metadata is not a string', body: { client_metadata: { [metadataHeader]: {} } } },
+      { label: 'malformed metadata JSON', body: { client_metadata: { [metadataHeader]: '{' } } },
+      { label: 'metadata JSON is not an object', body: { client_metadata: { [metadataHeader]: '[]' } } },
+      { label: 'malformed namespace map', body: { client_metadata: metadata([]) } },
+      { label: 'malformed namespace entry', body: { client_metadata: metadata({ [namespace]: null }) } },
+      { label: 'malformed member map', body: { client_metadata: metadata({ [namespace]: { functions: [] } }) } },
+      { label: 'malformed member entry', body: { client_metadata: metadata({ [namespace]: { functions: { lookup: null } } }) } },
+      { label: 'not Boolean', body: { client_metadata: metadata({ [namespace]: { functions: { lookup: { deferred: 'true' } } } }) } },
+      { label: 'missing deferred flag', body: { client_metadata: metadata({ [namespace]: { functions: { lookup: {} } } }) } },
+    ]);
+  });
+
+  it.each([false, true])('T28 rejects unsupported declarations, history and overrides before upstream (stream=%s)', async (stream) => {
+    await expectRejectedSearchRequests(stream, [
+      { label: 'missing description', body: { tools: [{ ...declaration, description: undefined }] } },
+      { label: 'missing parameter schema', body: { tools: [{ ...declaration, parameters: undefined }] } },
+      { label: 'malformed parameter schema', body: { tools: [{ ...declaration, parameters: [] }] } },
+      { label: 'server declaration', body: { tools: [{ ...declaration, execution: 'server' }] } },
+      { label: 'server call', body: { input: [{ ...searchCall, execution: 'server' }, searchOutput] } },
+      { label: 'server output', body: { input: [searchCall, { ...searchOutput, execution: 'server' }] } },
+      { label: 'search nested in a message', body: { input: [{ type: 'message', role: 'assistant', content: [searchCall] }] } },
+      {
+        label: 'search item in ordinary function output content',
+        body: { input: [{ type: 'function_call_output', call_id: 'ordinary_call', output: [searchCall] }] },
+      },
+      {
+        label: 'search item in ordinary custom output content',
+        body: { input: [{ type: 'custom_tool_call_output', call_id: 'ordinary_call', output: [searchOutput] }] },
+      },
+      {
+        label: 'nesting search in an ordinary tool output content part',
+        body: {
+          input: [
+            {
+              type: 'function_call_output',
+              call_id: 'ordinary_call',
+              output: [{ type: 'input_text', text: 'fixture', content: [searchCall] }],
+            },
+          ],
+        },
+      },
+      { label: 'search call nested in search call input', body: { input: [{ ...searchCall, input: [searchCall] }, searchOutput] } },
+      {
+        label: 'search output nested in search output content',
+        body: { input: [searchCall, { ...searchOutput, content: [searchOutput] }] },
+      },
+      {
+        label: 'search call with developer message fields',
+        body: { input: [{ ...searchCall, role: 'developer', content: 'fixture' }, searchOutput] },
+      },
+      {
+        label: 'search output with developer message fields',
+        body: { input: [searchCall, { ...searchOutput, role: 'developer', content: 'fixture' }] },
+      },
+      { label: 'encrypted search item', body: { input: [{ ...searchCall, encrypted_content: 'opaque' }, searchOutput] } },
+      { label: 'malformed result tool list', body: { input: [searchCall, { ...searchOutput, tools: {} }] } },
+      { label: 'unsupported result tool type', body: { input: [searchCall, { ...searchOutput, tools: [{ type: 'web_search' }] }] } },
+      {
+        label: 'missing standalone function result schema',
+        body: { input: [searchCall, { ...searchOutput, tools: [{ ...member, parameters: undefined }] }] },
+      },
+      {
+        label: 'missing namespace function result schema',
+        body: { input: [searchCall, { ...searchOutput, tools: [{ ...group, tools: [{ ...member, parameters: undefined }] }] }] },
+      },
+      {
+        label: 'missing namespace custom result format',
+        body: {
+          input: [searchCall, { ...searchOutput, tools: [{ ...group, tools: [{ type: 'custom', name: 'append', defer_loading: true }] }] }],
+        },
+      },
+      {
+        label: 'missing result deferral',
+        body: { input: [searchCall, { ...searchOutput, tools: [{ ...group, tools: [{ ...member, defer_loading: undefined }] }] }] },
+      },
+      {
+        label: 'result member is not deferred',
+        body: { input: [searchCall, { ...searchOutput, tools: [{ ...group, tools: [{ ...member, defer_loading: false }] }] }] },
+      },
+      {
+        label: 'conflicting result definitions',
+        body: {
+          input: [
+            searchCall,
+            { ...searchOutput, tools: [{ ...group, tools: [member, { ...member, parameters: { type: 'object', required: ['path'] } }] }] },
+          ],
+        },
+      },
+      { label: 'server continuation', body: { previous_response_id: 'previous_response' } },
+      { label: 'tool list override', body: { extra_params: { tools: [] } } },
+      { label: 'choice override', body: { extra_params: { tool_choice: 'auto' } } },
+      {
+        label: 'message override with history only',
+        body: { tools: [], input: [searchCall, searchOutput], extra_params: { messages: [] } },
+      },
+    ]);
+  });
+
+  it('T28 preserves protocol lookalikes stored as ordinary tool data and schema values', async () => {
+    const declarationWithData = {
+      type: 'function',
+      name: 'read_fixture',
+      parameters: {
+        type: 'object',
+        properties: { example: { default: { type: 'tool_search_call', arguments: { query: 'fixture data' } } } },
+      },
+    };
+    const output = {
+      type: 'function_call_output',
+      call_id: 'ordinary_call',
+      output: { record: { type: 'tool_search_output', tools: [] } },
+    };
+    let upstream: JsonObject | undefined;
+    mockFetch((_url, init) => {
+      if (typeof init?.body !== 'string') throw new Error('Expected an upstream request body');
+      upstream = JSON.parse(init.body) as JsonObject;
+      return Response.json({ status: 'completed', output: [] });
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const body = searchBody(false, { tools: [declaration, declarationWithData], input: [output, searchCall, searchOutput] });
+      expect((await submit(port, body)).status).toBe(200);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      expect(upstream?.tools).toEqual(expect.arrayContaining([expect.objectContaining(declarationWithData)]));
+      expect(upstream?.input).toMatchObject([output, { type: 'function_call', name: 'tool_search' }, { type: 'function_call_output' }]);
+    });
+  });
+
+  it('T29 enforces the body cap before parsing oversized search inventory or history', async () => {
+    const base = searchBody(true, { input: [searchCall, searchOutput] });
+    const limit = Buffer.byteLength(JSON.stringify(base)) + 10;
+    const largeText = 'x'.repeat(limit);
+    const oversized = [
+      searchBody(true, { client_metadata: metadata({ [largeText]: { functions: {} } }) }),
+      searchBody(true, { input: [searchCall, { ...searchOutput, tools: [{ ...group, description: largeText }] }] }),
+    ];
+    mockFetch(() => sse([terminal('completed')]));
+    await withBridge(bridgeConfig({ maxRequestBodyBytes: limit }), async (port) => {
+      expect((await submit(port, base)).status).toBe(200);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      for (const body of [...oversized.map((body) => JSON.stringify(body)), `${JSON.stringify(oversized[0])}{`]) {
+        const result = await request(port, 'POST', '/v1/responses', body, { 'content-type': 'application/json' });
+        expect(result.status).toBe(413);
+        expect(result.headers['content-type']).toContain('application/json');
+        expect(JSON.parse(result.text) as unknown).toMatchObject({
+          error: { message: `request body exceeds the configured limit of ${String(limit)} bytes` },
+        });
+        expect(globalThis.fetch).toHaveBeenCalledOnce();
+      }
+    });
+  });
+
+  it.each([false, true])('T30 restores search arguments and IDs with and without optional fields (stream=%s)', async (stream) => {
+    await withBridge(bridgeConfig(), async (port) => {
+      for (const includeId of [false, true]) {
+        for (const rawLimit of [undefined, '2', '0.2e1']) {
+          const argumentsObject = { query: ' find fixture ', ...(rawLimit === undefined ? {} : { limit: 2 }) };
+          const { id, ...base } = nativeSearch;
+          const argumentsText = rawLimit === undefined ? '{"query":" find fixture "}' : `{"query":" find fixture ","limit":${rawLimit}}`;
+          const native = { ...base, ...(includeId ? { id } : {}), arguments: argumentsText };
+          const expected = {
+            type: 'tool_search_call',
+            ...(includeId ? { id } : {}),
+            call_id: native.call_id,
+            arguments: argumentsObject,
+            execution: 'client',
+            status: 'completed',
+          };
+          mockFetch(() =>
+            stream
+              ? sse([added(native), done(native), terminal('completed', native)])
+              : Response.json({ status: 'completed', output: [native] }),
+          );
+          const result = await submit(port, searchBody(stream));
+          expect(result.status).toBe(200);
+          if (stream) {
+            const events = sseEvents(result.text);
+            expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.completed']);
+            expect(events[0]?.item).toEqual(expected);
+            expect(events[1]?.response).toMatchObject({ output: [events[0]?.item] });
+          } else {
+            expect((JSON.parse(result.text) as JsonObject).output).toEqual([expected]);
+          }
+        }
+      }
+    });
+  });
+
+  it('T30 retains the upstream item ID when only the native added event supplies it', async () => {
+    const withoutId = { ...nativeSearch, id: undefined };
+    mockFetch(() => sse([added(), done(withoutId), terminal('completed', withoutId)]));
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.completed']);
+      expect(events[0]?.item).toEqual(answeredSearch);
+      expect(events[1]?.response).toMatchObject({ output: [answeredSearch] });
+    });
+  });
+
+  it.each([false, true])('T31 rejects malformed upstream searches without dispatch (stream=%s)', async (stream) => {
+    const invalid: { label: string; overrides: JsonObject }[] = [
+      { label: 'invalid JSON', overrides: { arguments: '{' } },
+      { label: 'not an encoded string', overrides: { arguments: { query: 'fixture' } } },
+      { label: 'not a JSON object', overrides: { arguments: '[]' } },
+      { label: 'missing call ID', overrides: { call_id: undefined } },
+      { label: 'empty call ID', overrides: { call_id: '' } },
+      { label: 'unfinished call', overrides: { status: 'in_progress' } },
+      { label: 'missing query', overrides: { arguments: '{}' } },
+      { label: 'non-string query', overrides: { arguments: '{"query":3}' } },
+      { label: 'blank query', overrides: { arguments: '{"query":"   "}' } },
+      { label: 'extra field', overrides: { arguments: '{"query":"fixture","unexpected":true}' } },
+      { label: 'null limit', overrides: { arguments: '{"query":"fixture","limit":null}' } },
+      { label: 'fractional limit', overrides: { arguments: '{"query":"fixture","limit":1.5}' } },
+      { label: 'zero limit', overrides: { arguments: '{"query":"fixture","limit":0}' } },
+      { label: 'negative limit', overrides: { arguments: '{"query":"fixture","limit":-1}' } },
+      { label: 'unsafe limit', overrides: { arguments: '{"query":"fixture","limit":9007199254740992}' } },
+      { label: 'fraction rounded to maximum safe integer', overrides: { arguments: '{"query":"fixture","limit":9007199254740991.1}' } },
+      { label: 'fraction rounded to one', overrides: { arguments: '{"query":"fixture","limit":0.99999999999999999}' } },
+    ];
+    await withBridge(bridgeConfig(), async (port) => {
+      for (const { label, overrides } of invalid) {
+        const call = { ...nativeSearch, ...overrides };
+        let signal: AbortSignal | undefined;
+        mockFetch((_url, init) => {
+          signal = init?.signal ?? undefined;
+          return stream ? sse([done(call), terminal('completed', call)]) : Response.json({ status: 'completed', output: [call] });
+        });
+        const result = await submit(port, searchBody(stream));
+        if (stream) {
+          expect(result.status, label).toBe(200);
+          expect(
+            sseEvents(result.text).map(({ type }) => type),
+            label,
+          ).toEqual(['response.failed']);
+          expect(signal?.aborted, label).toBe(true);
+        } else {
+          expect(result.status, label).toBe(502);
+          expect(JSON.parse(result.text) as unknown, label).not.toHaveProperty('output');
+        }
+      }
+    });
+  });
+
+  it.each([false, true])(
+    'T32 completes the assistant lifecycle before search dispatch (provisional index=%s)',
+    async (provisionalIndex) => {
+      const text = { type: 'output_text', text: 'Let me find the fixture.', annotations: [] };
+      const message = { type: 'message', id: 'message_1', role: 'assistant', status: 'completed', content: [text] };
+      const messagePosition = { output_index: 0, item_id: message.id, content_index: 0 };
+      const searchPosition = { output_index: 1, item_id: nativeSearch.id };
+      const start = { type: 'response.output_item.added', output_index: 0, item: { ...message, status: 'in_progress', content: [] } };
+      const part = { type: 'response.content_part.added', ...messagePosition, part: { ...text, text: '' } };
+      const first = { type: 'response.output_text.delta', ...messagePosition, delta: 'Let me ' };
+      const last = { type: 'response.output_text.delta', ...messagePosition, delta: 'find the fixture.' };
+      const textDone = { type: 'response.output_text.done', ...messagePosition, text: text.text };
+      const partDone = { type: 'response.content_part.done', ...messagePosition, part: text };
+      const searchIndex = provisionalIndex ? 0 : 1;
+      const searchStart = [
+        added(nativeSearch, searchIndex),
+        { type: 'response.function_call_arguments.delta', ...searchPosition, output_index: searchIndex, delta: nativeSearch.arguments },
+      ];
+      mockFetch(() =>
+        sse([
+          // llama.cpp can start a tool before it allocates the assistant message index.
+          ...(provisionalIndex ? searchStart : []),
+          start,
+          part,
+          first,
+          ...(provisionalIndex ? [] : searchStart),
+          last,
+          { type: 'response.function_call_arguments.done', ...searchPosition, arguments: nativeSearch.arguments },
+          done(nativeSearch, 1),
+          textDone,
+          partDone,
+          done(message),
+          terminal('completed', message, nativeSearch),
+        ]),
+      );
+      await withBridge(bridgeConfig(), async (port) => {
+        const result = await submit(port, searchBody(true));
+        expect(result.status).toBe(200);
+        const events = sseEvents(result.text);
+        const completedMessage = { ...message, phase: 'commentary' };
+        const expected = [
+          { ...start, item: { ...start.item, phase: 'commentary' } },
+          part,
+          first,
+          last,
+          textDone,
+          partDone,
+          done(completedMessage),
+          done(answeredSearch, 1),
+          {
+            type: 'response.completed',
+            response: {
+              id: 'resp_fixture',
+              object: 'response',
+              model: 'qwen',
+              status: 'completed',
+              output: [completedMessage, answeredSearch],
+              output_text: text.text,
+            },
+          },
+        ];
+        expect(events).toEqual(expected.map((event, sequence_number) => ({ ...event, sequence_number })));
+      });
+    },
+  );
+
+  it.each(['before tools', 'after tools', 'absent'])('T32 preserves tool order with assistant completion %s', async (messageEnd) => {
+    const text = { type: 'output_text', text: 'Checking the fixture.' };
+    const message = { type: 'message', id: 'message_1', role: 'assistant', status: 'completed', content: [text] };
+    const ordinary = { ...nativeSearch, id: 'item_status', call_id: 'call_status', name: 'status', arguments: '{}' };
+    const hasMessage = messageEnd !== 'absent';
+    const searchIndex = hasMessage ? 1 : 0;
+    const ordinaryIndex = searchIndex + 1;
+    const initialOutput = hasMessage ? [message] : [];
+    const messageStart = { type: 'response.output_item.added', output_index: 0, item: { ...message, status: 'in_progress', content: [] } };
+    const textDelta = { type: 'response.output_text.delta', output_index: 0, item_id: message.id, delta: text.text };
+    const ordinaryDelta = {
+      type: 'response.function_call_arguments.delta',
+      output_index: ordinaryIndex,
+      item_id: ordinary.id,
+      delta: ordinary.arguments,
+    };
+    mockFetch(() =>
+      sse([
+        ...(hasMessage ? [messageStart] : []),
+        added(nativeSearch, searchIndex),
+        added(ordinary, ordinaryIndex),
+        ...(hasMessage ? [textDelta] : []),
+        ...(messageEnd === 'before tools' ? [done(message)] : []),
+        ordinaryDelta,
+        done(ordinary, ordinaryIndex),
+        done(nativeSearch, searchIndex),
+        ...(messageEnd === 'after tools' ? [done(message)] : []),
+        terminal('completed', ...initialOutput, nativeSearch, ordinary),
+      ]),
+    );
+    await withBridge(bridgeConfig(), async (port) => {
+      const result = await submit(port, searchBody(true, { tools: [declaration, { type: 'function', name: ordinary.name }] }));
+      const events = sseEvents(result.text);
+      expect(events.map(({ type, output_index }) => [type, output_index])).toEqual([
+        ...(hasMessage
+          ? [
+              ['response.output_item.added', 0],
+              ['response.output_text.delta', 0],
+              ['response.output_item.done', 0],
+            ]
+          : []),
+        ['response.output_item.done', searchIndex],
+        ['response.output_item.added', ordinaryIndex],
+        ['response.function_call_arguments.delta', ordinaryIndex],
+        ['response.output_item.done', ordinaryIndex],
+        ['response.completed', undefined],
+      ]);
+      const output = [...initialOutput.map((item) => ({ ...item, phase: 'commentary' })), answeredSearch, ordinary];
+      expect(events.filter(({ type }) => type === 'response.output_item.done').map(({ item }) => item)).toEqual(output);
+      expect(events.at(-1)?.response).toMatchObject({ output });
+    });
+  });
+
+  it.each(
+    ['search-search', 'search-function', 'function-search'].flatMap((sequence) =>
+      (['id', 'call_id'] as const).flatMap((identity) => [false, true].map((stream) => ({ sequence, identity, stream }))),
+    ),
+  )(
+    'T33 rejects a $sequence $identity collision before the conflicting dispatch (stream=$stream)',
+    async ({ sequence, identity, stream }) => {
+      const secondSearch = { ...nativeSearch, id: 'second_search_item', call_id: 'second_search_call' };
+      const ordinary = { ...nativeSearch, id: 'ordinary_item', call_id: 'ordinary_call', name: 'status', arguments: '{}' };
+      const first = sequence === 'function-search' ? ordinary : nativeSearch;
+      const second = { ...(sequence === 'search-function' ? ordinary : secondSearch), [identity]: first[identity] };
+      let signal: AbortSignal | undefined;
+      mockFetch((_url, init) => {
+        signal = init?.signal ?? undefined;
+        return stream
+          ? sse([done(first), done(second, 1), terminal('completed', first, second)])
+          : Response.json({ status: 'completed', output: [first, second] });
+      });
+      await withBridge(bridgeConfig(), async (port) => {
+        const result = await submit(port, searchBody(stream, { tools: [declaration, { type: 'function', name: ordinary.name }] }));
+        if (stream) {
+          const events = sseEvents(result.text);
+          expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.failed']);
+          expect(events[0]?.item).toEqual(first === ordinary ? ordinary : answeredSearch);
+          expect(signal?.aborted).toBe(true);
+        } else {
+          expect(result.status).toBe(502);
+          expect(JSON.parse(result.text) as unknown).not.toHaveProperty('output');
+        }
+      });
+    },
+  );
+
+  it.each([
+    { ordinaryType: 'function_call', searchFirst: false },
+    { ordinaryType: 'function_call', searchFirst: true },
+    { ordinaryType: 'message', searchFirst: false },
+    { ordinaryType: 'message', searchFirst: true },
+  ])('T33 rejects a reused final index with $ordinaryType (search first=$searchFirst)', async ({ ordinaryType, searchFirst }) => {
+    const ordinary =
+      ordinaryType === 'function_call'
+        ? { ...nativeSearch, id: 'ordinary_item', call_id: 'ordinary_call', name: 'status', arguments: '{}' }
+        : { type: 'message', id: 'assistant_item', status: 'completed', role: 'assistant', content: [] };
+    const [first, second] = searchFirst ? [nativeSearch, ordinary] : [ordinary, nativeSearch];
+    let signal: AbortSignal | undefined;
+    mockFetch((_url, init) => {
+      signal = init?.signal ?? undefined;
+      return sse([done(first), done(second), terminal('completed', second)]);
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const result = await submit(port, searchBody(true, { tools: [declaration, { type: 'function', name: 'status' }] }));
+      const events = sseEvents(result.text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.failed']);
+      expect(events[0]?.item).toMatchObject({ id: first.id });
+      expect(signal?.aborted).toBe(true);
+    });
+  });
+
+  it('T33 emits an identical search completion once', async () => {
+    mockFetch(() => sse([added(), done(), done({ ...nativeSearch }), terminal('completed', nativeSearch)]));
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.completed']);
+      expect(events[0]?.item).toEqual(answeredSearch);
+      expect(events[1]?.response).toMatchObject({ output: [answeredSearch] });
+    });
+  });
+
+  it.each([
+    { label: 'item ID', item: { ...nativeSearch, id: 'different_item' }, index: 0 },
+    { label: 'call ID', item: { ...nativeSearch, call_id: 'different_call' }, index: 0 },
+    { label: 'output index', item: nativeSearch, index: 1 },
+    { label: 'arguments', item: { ...nativeSearch, arguments: '{"query":"a different fixture"}' }, index: 0 },
+  ])('T33 fails on a repeated done with a changed $label', async ({ item, index }) => {
+    let signal: AbortSignal | undefined;
+    mockFetch((_url, init) => {
+      signal = init?.signal ?? undefined;
+      return sse([added(), done(), done(item, index), terminal('completed', nativeSearch)]);
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.failed']);
+      expect(events[0]?.item).toEqual(answeredSearch);
+      expect(signal?.aborted).toBe(true);
+    });
+  });
+
+  it.each([
+    { label: 'item ID', snapshot: [{ ...nativeSearch, id: 'different_item' }] },
+    { label: 'call ID', snapshot: [{ ...nativeSearch, call_id: 'different_call' }] },
+    { label: 'arguments', snapshot: [{ ...nativeSearch, arguments: '{"query":"a different fixture"}' }] },
+    { label: 'completion status', snapshot: [{ ...nativeSearch, status: 'in_progress' }] },
+    { label: 'output index', snapshot: [{ type: 'message', id: 'message_shift', role: 'assistant', content: [] }, nativeSearch] },
+  ])('T34 fails before forwarding a terminal snapshot with changed $label', async ({ snapshot }) => {
+    let signal: AbortSignal | undefined;
+    mockFetch((_url, init) => {
+      signal = init?.signal ?? undefined;
+      return sse([added(), done(), terminal('completed', ...snapshot)]);
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', 'response.failed']);
+      expect(events[0]?.item).toEqual(answeredSearch);
+      expect(signal?.aborted).toBe(true);
+    });
+  });
+
+  it.each(['completed', 'failed', 'incomplete', 'eof'])(
+    'T35 suppresses unfinished searches at %s and stops at the first terminal',
+    async (status) => {
+      const unfinished = { ...nativeSearch, id: 'partial_item', call_id: 'partial_call', status: 'in_progress', arguments: '{"qu' };
+      const lateDone = { ...unfinished, status: 'completed', arguments: '{"query":"a late fixture"}' };
+      let signal: AbortSignal | undefined;
+      mockFetch((_url, init) => {
+        signal = init?.signal ?? undefined;
+        return sse([
+          added(),
+          done(),
+          added(unfinished, 1),
+          { type: 'response.function_call_arguments.delta', output_index: 1, item_id: unfinished.id, delta: unfinished.arguments },
+          ...(status === 'eof'
+            ? []
+            : [terminal(status, nativeSearch, unfinished), done(lateDone, 1), terminal('completed', nativeSearch, lateDone)]),
+        ]);
+      });
+      await withBridge(bridgeConfig(), async (port) => {
+        const result = await submit(port, searchBody(true));
+        const events = sseEvents(result.text);
+        const expectedStatus = status === 'incomplete' ? 'incomplete' : 'failed';
+        expect(events.map(({ type }) => type)).toEqual(['response.output_item.done', `response.${expectedStatus}`]);
+        expect(events[0]?.item).toEqual(answeredSearch);
+        expect(result.text).not.toContain('partial_item');
+        if (status === 'failed' || status === 'incomplete') {
+          expect(events[1]?.response).toMatchObject({ id: 'resp_fixture', status, output: [answeredSearch] });
+        } else {
+          expect(signal?.aborted).toBe(true);
+          expect(events[1]?.response).not.toMatchObject({ id: 'resp_fixture' });
+        }
+      });
+    },
+  );
+
+  it('T35 rejects a successful snapshot containing a search without a done event', async () => {
+    mockFetch(() => sse([terminal('completed', nativeSearch)]));
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.failed']);
+    });
+  });
+
+  it('T35 keeps a search undispatched when success arrives before the assistant message completes', async () => {
+    const text = { type: 'output_text', text: 'Checking the fixture.' };
+    const message = { type: 'message', id: 'unfinished_message', role: 'assistant', status: 'completed', content: [text] };
+    let signal: AbortSignal | undefined;
+    mockFetch((_url, init) => {
+      signal = init?.signal ?? undefined;
+      return sse([
+        { type: 'response.output_item.added', output_index: 0, item: { ...message, status: 'in_progress', content: [] } },
+        { type: 'response.output_text.delta', output_index: 0, item_id: message.id, content_index: 0, delta: text.text },
+        added(nativeSearch, 1),
+        done(nativeSearch, 1),
+        terminal('completed', message, nativeSearch),
+      ]);
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const events = sseEvents((await submit(port, searchBody(true))).text);
+      expect(events.map(({ type }) => type)).toEqual(['response.output_item.added', 'response.output_text.delta', 'response.failed']);
+      expect(events.at(-1)?.response).toMatchObject({ status: 'failed', output: [] });
+      expect(signal?.aborted).toBe(true);
+    });
+  });
+
+  it('T36 aborts upstream when Codex disconnects during a search without dispatching it', async () => {
+    const { promise: upstreamAborted, resolve: notifyUpstreamAbort } = Promise.withResolvers<true>();
+    const marker = { type: 'response.in_progress', response: { id: 'resp_fixture', status: 'in_progress', output: [] } };
+    const partial = { type: 'response.function_call_arguments.delta', output_index: 0, item_id: nativeSearch.id, delta: '{"qu' };
+    const frame = new TextEncoder().encode(await sse([added(), partial, marker]).text());
+    mockFetch((_url, init) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error('Expected an upstream abort signal');
+      signal.addEventListener(
+        'abort',
+        () => {
+          notifyUpstreamAbort(true);
+        },
+        { once: true },
+      );
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(frame);
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    await withBridge(bridgeConfig(), async (port) => {
+      const body = JSON.stringify(searchBody(true));
+      const { promise: reachedSearch, resolve: notifyReachedSearch, reject: notifyError } = Promise.withResolvers<true>();
+      let received = '';
+      const client = http.request({
+        host: '127.0.0.1',
+        port,
+        path: '/v1/responses',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) },
+      });
+      client.on('error', notifyError);
+      client.on('response', (response) => {
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          received += chunk;
+          if (received.includes('event: response.in_progress') && received.endsWith('\n\n')) notifyReachedSearch(true);
+        });
+        response.on('end', () => {
+          notifyReachedSearch(true);
+        });
+        response.on('error', notifyError);
+      });
+      client.end(body);
+      try {
+        await reachedSearch;
+        expect(sseEvents(received).map(({ type }) => type)).toEqual(['response.in_progress']);
+      } finally {
+        client.destroy();
+      }
+      await upstreamAborted;
+      expect(sseEvents(received).map(({ type }) => type)).toEqual(['response.in_progress']);
+    });
+  });
+});
+
 describe('configuration validation', () => {
   it('loads defaults, object URL forms, and explicit MCP disablement', async () => {
     await expect(loadConfig()).resolves.toEqual({

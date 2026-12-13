@@ -8,6 +8,8 @@ web_search = "live"
 # In its model entry set use_responses_lite=true, tool_mode="direct", and
 # supports_search_tool=false. In that profile set web_search="disabled" and
 # features.incremental_tools=true, then start a fresh Codex session.
+# For tool discovery, set supports_search_tool=true in that model entry and
+# features.tool_registry.turn_metadata_includes_tool_info=true in the profile.
 
 [model_providers.llama_cpp_bridge]
 name = "llama.cpp through codex-llama.cpp-bridge"

@@ -120,9 +120,18 @@ Use a separate profile and model catalog to enable incremental tool declarations
 2. In the profile, point `model_catalog_json` at that catalog. Set `features.incremental_tools = true` and `web_search = "disabled"`.
 3. Configure your direct MCP tools and start a fresh Codex session.
 
-The bridge reads `additional_tools` declarations and Codex’s default tool notices from the full request history. `tool_search` and
-continuations that omit that history are outside this profile’s scope. See the [request contract](DESIGN.md#additional-tools-target-state)
-and [live smoke test](MANUAL_TEST_PROMPTS.md#additional-tools-with-live-llamacpp).
+The bridge reads `additional_tools` declarations and Codex’s default tool notices from the full request history.
+See the [request contract](DESIGN.md#additional-tools) and [live smoke test](MANUAL_TEST_PROMPTS.md#additional-tools-with-live-llamacpp).
+
+#### Tool Discovery
+
+To also enable discovery for deferred MCP tools, set `supports_search_tool` to `true` in the model entry and add
+`features.tool_registry.turn_metadata_includes_tool_info = true` to the profile. Keep `web_search = "disabled"` and start a
+fresh Codex session. Codex searches its registry, approves calls, and executes discovered tools.
+
+The bridge needs the current Codex inventory and retained search history to expose discovered tools to llama.cpp. If local
+compaction drops a search result, Codex can rediscover the tool on a later turn. See the [discovery protocol](DESIGN.md#tool-search)
+and [live smoke test](MANUAL_TEST_PROMPTS.md#tool-search-with-live-llamacpp).
 
 ## Ollama
 

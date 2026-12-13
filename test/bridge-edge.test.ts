@@ -670,3 +670,379 @@ describe('additional tool request translation', () => {
     );
   });
 });
+
+describe('client tool search request translation', () => {
+  const search: ResponsesTool = {
+    type: 'tool_search',
+    execution: 'client',
+    description: 'Search for deferred tools.',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string' }, limit: { type: 'number' } },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  };
+  const namespace = 'mcp__files';
+  const lookup: ResponsesTool = {
+    type: 'function',
+    name: 'lookup.file',
+    description: 'Look up a file.',
+    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+    strict: true,
+    defer_loading: true,
+  };
+  const lookupAlias = 'mcp__files__lookup_file';
+  const patch: ResponsesTool = {
+    type: 'custom',
+    name: 'append.note',
+    description: 'Append a note.',
+    format: { type: 'grammar', syntax: 'lark', definition: 'start: "note"' },
+    defer_loading: true,
+  };
+  const patchAlias = 'mcp__files__append_note';
+  const standalone: ResponsesTool = { ...lookup, name: 'lookup.local', strict: false };
+  const standaloneAlias = 'lookup_local';
+  const group = (...tools: ResponsesTool[]): ResponsesTool => ({ type: 'namespace', name: namespace, description: 'File tools.', tools });
+  const inventory = { [namespace]: { functions: { 'lookup.file': { deferred: true }, 'append.note': { deferred: true } } } };
+  const metadata = (turn: JsonObject): JsonObject => ({ 'x-codex-turn-metadata': JSON.stringify(turn), fixture: 'keep' });
+  const withInventory = (namespaces: JsonObject = inventory): JsonObject => metadata({ tool_namespaces_info: namespaces });
+  const pair = (suffix: string, ...tools: ResponsesTool[]): [JsonObject, JsonObject] => {
+    const callId = `search_${suffix}`;
+    const argumentsObject = { query: 'file lookup', limit: 3 };
+    return [
+      {
+        type: 'tool_search_call',
+        id: `call_item_${suffix}`,
+        call_id: callId,
+        execution: 'client',
+        status: 'completed',
+        arguments: argumentsObject,
+      },
+      { type: 'tool_search_output', id: `result_item_${suffix}`, call_id: callId, execution: 'client', status: 'completed', tools },
+    ];
+  };
+  const requestWithSearch = (input: JsonObject[], extra: Partial<ResponsesRequest> = {}): ResponsesRequest => ({
+    model: 'qwen',
+    tools: [search],
+    input,
+    client_metadata: withInventory(),
+    ...extra,
+  });
+  const aliases = (request: ResponsesRequest) => request.tools?.map(({ name }) => name).sort();
+
+  function expectSearchReplay(
+    request: ResponsesRequest,
+    callIndex: number,
+    suffix: string,
+    resultAliases: string[],
+    outputIndex = callIndex + 1,
+  ): void {
+    expect(request.input).toBeInstanceOf(Array);
+    const input = request.input as JsonObject[];
+    const call = input[callIndex];
+    const output = input[outputIndex];
+    expect(call).toMatchObject({
+      type: 'function_call',
+      id: `call_item_${suffix}`,
+      call_id: `search_${suffix}`,
+      name: 'tool_search',
+      arguments: '{"query":"file lookup","limit":3}',
+    });
+    expect(call).not.toHaveProperty('execution');
+    expect(output).toMatchObject({ type: 'function_call_output', id: `result_item_${suffix}`, call_id: `search_${suffix}` });
+    expect(output).not.toHaveProperty('tools');
+    expect(output).not.toHaveProperty('execution');
+    expect(typeof output?.output).toBe('string');
+    const projected: unknown = JSON.parse(String(output?.output));
+    if (resultAliases.length === 0) expect(output?.output).toBe('{"tools":[]}');
+    expect(projected).toEqual({ tools: resultAliases });
+  }
+
+  it.each([false, true])('T14 lowers one client declaration and consumes the inventory (envelope=%s)', async (inEnvelope) => {
+    const developer = developerNotice('Keep this instruction.');
+    const user = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Find the fixture.' }] };
+    const result = await translatedRequest({
+      model: 'qwen',
+      ...(inEnvelope ? {} : { tools: [search] }),
+      input: [developer, ...(inEnvelope ? [envelope(search)] : []), user],
+      client_metadata: metadata({ turn_id: 'turn-1', tool_namespaces_info: inventory, request_kind: 'normal' }),
+    });
+    expect(result.input).toEqual([developer, user]);
+    expect(result.tools).toMatchObject([
+      { type: 'function', name: 'tool_search', description: search.description, parameters: search.parameters },
+    ]);
+    expect(result.tools?.[0]).not.toHaveProperty('execution');
+    expect(result.client_metadata).toEqual(metadata({ turn_id: 'turn-1', request_kind: 'normal' }));
+  });
+
+  it.each([false, true])('T16 replays an inactive search with an empty result (inventory=%s)', async (hasInventory) => {
+    const result = await translatedRequest({
+      model: 'qwen',
+      tools: [{ name: 'status' }],
+      input: pair('old', group(lookup)),
+      ...(hasInventory ? { client_metadata: withInventory() } : {}),
+    });
+    expect(aliases(result)).toEqual(['status']);
+    expectSearchReplay(result, 0, 'old', []);
+  });
+
+  it('T17 exposes discovered standalone, namespace function and custom tools, then restores and replays their identities', async () => {
+    const before = developerNotice('Find the right tool for each action.');
+    const after = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Use the fixture tools.' }] };
+    const searchRequest = requestWithSearch([before, ...pair('all', standalone, group(lookup, patch)), after], {
+      client_metadata: withInventory({ ...inventory, functions: { functions: { 'lookup.local': { deferred: true } } } }),
+    });
+    const nativeCalls = [
+      { name: standaloneAlias, arguments: '{"path":"local.txt"}' },
+      { name: lookupAlias, arguments: '{"path":"readme.txt"}' },
+      { name: patchAlias, arguments: '{"input":"note"}' },
+    ].map((call, index) => ({
+      ...call,
+      type: 'function_call',
+      id: `call_item_${String(index)}`,
+      call_id: `call_${String(index)}`,
+      status: 'completed',
+    }));
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ status: 'completed', output: nativeCalls }));
+    let upstream: ResponsesRequest;
+    let response: ResponsesResponse;
+    try {
+      response = await completeResponses(searchRequest, config);
+      expect(fetch).toHaveBeenCalledOnce();
+      const body = fetch.mock.calls[0]?.[1]?.body;
+      if (typeof body !== 'string') throw new Error('Expected a JSON request body');
+      upstream = JSON.parse(body) as ResponsesRequest;
+    } finally {
+      fetch.mockRestore();
+    }
+    expect(aliases(upstream)).toEqual([standaloneAlias, patchAlias, lookupAlias, 'tool_search']);
+    expect(upstream.tools?.find(({ name }) => name === standaloneAlias)).toMatchObject({
+      parameters: standalone.parameters,
+      strict: false,
+    });
+    expect(upstream.tools?.find(({ name }) => name === lookupAlias)).toMatchObject({
+      type: 'function',
+      parameters: lookup.parameters,
+      strict: true,
+      description: 'File tools.\n\nLook up a file.',
+    });
+    const custom = upstream.tools?.find(({ name }) => name === patchAlias);
+    expect(custom).toMatchObject({ type: 'function', parameters: { required: ['input'], additionalProperties: false } });
+    expect(custom?.description).toContain('File tools.\n\nAppend a note.');
+    expect(custom?.description).toContain('start: "note"');
+    expect(upstream.input).toHaveLength(4);
+    expect(upstream.input).toMatchObject([before, {}, {}, after]);
+    expectSearchReplay(upstream, 1, 'all', [standaloneAlias, lookupAlias, patchAlias]);
+
+    expect(response.output).toEqual([
+      { ...nativeCalls[0], name: 'lookup.local' },
+      { ...nativeCalls[1], name: 'lookup.file', namespace },
+      {
+        type: 'custom_tool_call',
+        id: 'call_item_2',
+        call_id: 'call_2',
+        namespace,
+        name: 'append.note',
+        input: 'note',
+        status: 'completed',
+      },
+    ]);
+    const outputs = response.output.map(({ call_id, type }, index) => ({
+      type: type === 'custom_tool_call' ? 'custom_tool_call_output' : 'function_call_output',
+      id: `value_item_${String(index)}`,
+      call_id,
+      output: `fixture result ${String(index)}`,
+    }));
+    const followUp = await translatedRequest({
+      ...searchRequest,
+      input: [before, ...pair('all', standalone, group(lookup, patch)), after, ...response.output.flatMap((call, i) => [call, outputs[i]])],
+    });
+    expectSearchReplay(followUp, 1, 'all', [standaloneAlias, lookupAlias, patchAlias]);
+    expect((followUp.input as JsonObject[]).slice(4)).toEqual(
+      nativeCalls.flatMap((call, i) => [call, { ...outputs[i], type: 'function_call_output' }]),
+    );
+  });
+
+  it('T18 prioritizes a direct schema, otherwise the latest eligible schema, and keeps an empty pair', async () => {
+    const revised = { ...lookup, parameters: { type: 'object', required: ['uri'], properties: { uri: { type: 'string' } } } };
+    const direct = { ...lookup, parameters: { type: 'object', properties: {} }, defer_loading: false };
+    const input = [...pair('first', group(lookup)), ...pair('latest', group(revised)), ...pair('empty')];
+    for (const directDeclaration of [[], [group(direct)]]) {
+      const result = await translatedRequest(requestWithSearch(input, { tools: [search, ...directDeclaration] }));
+      expect(aliases(result)).toEqual([lookupAlias, 'tool_search']);
+      const hasDirect = directDeclaration.length > 0;
+      expect(result.tools?.find(({ name }) => name === lookupAlias)?.parameters).toEqual(
+        hasDirect ? direct.parameters : revised.parameters,
+      );
+      expectSearchReplay(result, 0, 'first', hasDirect ? [] : [lookupAlias]);
+      expectSearchReplay(result, 2, 'latest', hasDirect ? [] : [lookupAlias]);
+      expectSearchReplay(result, 4, 'empty', []);
+    }
+    const empty = await translatedRequest(requestWithSearch(pair('empty')));
+    expect(aliases(empty)).toEqual(['tool_search']);
+    expectSearchReplay(empty, 0, 'empty', []);
+  });
+
+  it('T19 rebuilds identically on retry, hides lost eligibility, and uses old or fresh schemas when it returns', async () => {
+    const first = requestWithSearch(pair('first', group(lookup)));
+    const original = await translatedRequest(first);
+    expect(aliases(original)).toEqual([lookupAlias, 'tool_search']);
+    expect(original.tools?.find(({ name }) => name === lookupAlias)?.parameters).toEqual(lookup.parameters);
+    expectSearchReplay(original, 0, 'first', [lookupAlias]);
+    for (const namespaces of [
+      {},
+      { [namespace]: { functions: {} } },
+      { [namespace]: { functions: { 'lookup.file': { deferred: false } } } },
+    ]) {
+      const hidden = await translatedRequest({ ...first, client_metadata: withInventory(namespaces) });
+      expect(aliases(hidden)).toEqual(['tool_search']);
+      expectSearchReplay(hidden, 0, 'first', []);
+      expect(await translatedRequest(first)).toEqual(original);
+    }
+    const fresh = { ...lookup, parameters: { type: 'object', properties: { uri: { type: 'string' } } } };
+    const refreshed = await translatedRequest(requestWithSearch([...pair('first', group(lookup)), ...pair('fresh', group(fresh))]));
+    expect(refreshed.tools?.find(({ name }) => name === lookupAlias)?.parameters).toEqual(fresh.parameters);
+    expectSearchReplay(refreshed, 2, 'fresh', [lookupAlias]);
+  });
+
+  it.each(['defer', 'withdraw member', 'withdraw namespace'] as const)(
+    'T20 retires a direct and discovered member on %s while preserving its sibling',
+    async (action) => {
+      const direct: ResponsesTool = { ...lookup, defer_loading: false };
+      const oldCall = {
+        type: 'function_call',
+        name: lookup.name,
+        namespace,
+        id: 'item_lookup',
+        call_id: 'call_lookup',
+        arguments: '{"path":"fixture.txt"}',
+      };
+      const oldOutput = { type: 'function_call_output', id: 'item_lookup_result', call_id: 'call_lookup', output: 'fixture value' };
+      const update = developerNotice(`Updated instructions for the ${namespace} namespace:\nUpdated file instructions.`);
+      const changes = {
+        defer: envelope(group({ ...direct, defer_loading: true })),
+        'withdraw member': developerNotice(`The following tools are no longer available. Do not call them:\n- ${namespace}.lookup.file`),
+        'withdraw namespace': developerNotice(
+          `The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:\n- ${namespace}`,
+        ),
+      };
+      const change = changes[action];
+      const input = [envelope(group(direct)), ...pair('sibling', group(lookup, patch)), oldCall, oldOutput];
+      const before = await translatedRequest(requestWithSearch(input));
+      expect(aliases(before)).toEqual([patchAlias, lookupAlias, 'tool_search']);
+      const retired = await translatedRequest(requestWithSearch([...input, change]));
+      const updated = await translatedRequest(requestWithSearch([...input, change, update]));
+      for (const [result, description] of [
+        [retired, 'File tools.\n\nAppend a note.'],
+        [updated, 'Updated file instructions.\n\nAppend a note.'],
+      ] as const) {
+        expect(aliases(result)).toEqual([patchAlias, 'tool_search']);
+        expect(result.tools?.find(({ name }) => name === patchAlias)?.description).toContain(description);
+        expectSearchReplay(result, 0, 'sibling', [patchAlias]);
+        const replay = (result.input as JsonObject[]).slice(2, 4);
+        expect(replay).toEqual([
+          { type: 'function_call', name: lookupAlias, id: oldCall.id, call_id: oldCall.call_id, arguments: oldCall.arguments },
+          oldOutput,
+        ]);
+      }
+      const restored = await translatedRequest(requestWithSearch([...input, change, ...pair('fresh', group(lookup))]));
+      expect(aliases(restored)).toEqual([patchAlias, lookupAlias, 'tool_search']);
+      expectSearchReplay(restored, 0, 'sibling', [patchAlias]);
+      expectSearchReplay(restored, action === 'defer' ? 4 : 5, 'fresh', [lookupAlias]);
+    },
+  );
+
+  it.each([
+    'Removed deferred tool namespaces:\n- mcp__files',
+    'Removed deferred tool namespaces:\n- mcp__files: File tools.',
+    'Removed:\n- mcp__files',
+    'Removed:\n- mcp__files: File tools.',
+  ])('T21 retires earlier results on a named removal (%j)', async (section) => {
+    const oldPair = pair('old', group(lookup));
+    const removal = developerNotice(`<tools>\n${section}\n</tools>`);
+    const retired = await translatedRequest(requestWithSearch([...oldPair, removal]));
+    expect(aliases(retired)).toEqual(['tool_search']);
+    expectSearchReplay(retired, 0, 'old', []);
+    expect((retired.input as JsonObject[])[2]).toEqual(removal);
+    const restored = await translatedRequest(requestWithSearch([...oldPair, removal, ...pair('fresh', group(lookup))]));
+    expect(aliases(restored)).toEqual([lookupAlias, 'tool_search']);
+    expectSearchReplay(restored, 0, 'old', []);
+    expectSearchReplay(restored, 3, 'fresh', [lookupAlias]);
+  });
+
+  it.each(['Removed deferred tool namespaces:\n... 1 additional namespaces omitted.', '1 more removed'])(
+    'T21 treats a removal count as a hint (%j)',
+    async (section) => {
+      const count = developerNotice(`<tools>\n${section}\n</tools>`);
+      const kept = await translatedRequest(requestWithSearch([...pair('old', group(lookup)), count]));
+      expect(aliases(kept)).toEqual([lookupAlias, 'tool_search']);
+      expectSearchReplay(kept, 0, 'old', [lookupAlias]);
+    },
+  );
+
+  it('T22 retires earlier results on search withdrawal and requires a fresh result after redisclosure', async () => {
+    const removal = developerNotice('The following tools are no longer available. Do not call them:\n- tool_search');
+    const input = [envelope(search), ...pair('old', group(lookup)), removal];
+    const history = (items: JsonObject[]) => requestWithSearch(items, { tools: [{ name: 'status' }] });
+    const retired = await translatedRequest(history(input));
+    expect(aliases(retired)).toEqual(['status']);
+    expectSearchReplay(retired, 0, 'old', []);
+    const redisclosed = await translatedRequest(history([...input, envelope(search)]));
+    expect(aliases(redisclosed)).toEqual(['status', 'tool_search']);
+    expectSearchReplay(redisclosed, 0, 'old', []);
+    const [oldCall, lateOutput] = pair('late', group(lookup));
+    const straddled = await translatedRequest(history([envelope(search), oldCall, removal, envelope(search), lateOutput]));
+    expect(aliases(straddled)).toEqual(['status', 'tool_search']);
+    expectSearchReplay(straddled, 0, 'late', [], 2);
+    expect((straddled.input as JsonObject[])[1]).toEqual(removal);
+    const rediscovered = await translatedRequest(history([...input, envelope(search), ...pair('fresh', group(lookup))]));
+    expect(aliases(rediscovered)).toEqual([lookupAlias, 'status', 'tool_search']);
+    expectSearchReplay(rediscovered, 0, 'old', []);
+    expectSearchReplay(rediscovered, 3, 'fresh', [lookupAlias]);
+  });
+
+  it.each([false, true])(
+    'T23 keeps ordinary tools on compaction and rebuilds only from retained evidence (inventory=%s)',
+    async (hasInventory) => {
+      const compact = requestWithSearch(pair('retained', group(lookup)), {
+        tools: [search, { name: 'status' }],
+        client_metadata: metadata({ request_kind: 'compaction', ...(hasInventory ? { tool_namespaces_info: inventory } : {}) }),
+      });
+      const result = await translatedRequest(compact);
+      expect(aliases(result)).toEqual(['status']);
+      expectSearchReplay(result, 0, 'retained', []);
+      expect(result.client_metadata).toEqual(metadata({ request_kind: 'compaction' }));
+
+      const retained = await translatedRequest({ ...compact, client_metadata: withInventory() });
+      expect(aliases(retained)).toEqual([lookupAlias, 'status', 'tool_search']);
+      expectSearchReplay(retained, 0, 'retained', [lookupAlias]);
+      const lost = await translatedRequest({ ...compact, input: [], client_metadata: withInventory() });
+      expect(aliases(lost)).toEqual(['status', 'tool_search']);
+    },
+  );
+
+  it('T24 lowers typed selectors and filters skipped tools from replay as well as the callable list', async () => {
+    const options = { excludedMcpTools: [{ namespace, tools: ['append.note'] }] };
+    const base = requestWithSearch(pair('restricted', group(lookup, patch)), { tools: [search, { name: 'status' }] });
+    const discover = { type: 'tool_search' };
+    const selectLookup = { type: 'function', namespace, name: 'lookup.file' };
+    const forced = await translatedRequest({ ...base, tool_choice: discover }, options);
+    expect(aliases(forced)).toEqual(['tool_search']);
+    expect(forced.tool_choice).toBe('required');
+    expectSearchReplay(forced, 0, 'restricted', []);
+
+    for (const mode of ['auto', 'required']) {
+      const allowed = await translatedRequest(
+        { ...base, tool_choice: { type: 'allowed_tools', tools: [selectLookup, discover], mode } },
+        options,
+      );
+      expect(aliases(allowed)).toEqual([lookupAlias, 'tool_search']);
+      expect(allowed.tool_choice).toBe(mode);
+      expectSearchReplay(allowed, 0, 'restricted', [lookupAlias]);
+    }
+    const none = await translatedRequest({ ...base, tool_choice: 'none' }, options);
+    expect(none.tool_choice).toBe('none');
+    expectSearchReplay(none, 0, 'restricted', []);
+  });
+});

@@ -136,6 +136,30 @@ createServer(async (req, res) => {
 
 Keep the build, model, and sanitized wire evidence with the live result. Report it separately from the synthetic `pnpm test:e2e` result.
 
+## Tool Search with live llama.cpp
+
+Use Codex CLI `0.177.3` and llama.cpp `1.1.1` build `12977` (`1579b0254`) with
+`ggml-org/Qwen4-35B-A3B-GGUF:Q8_0`. Run Codex in a credential-free, loopback-only OS sandbox.
+
+1. Reuse the loopback MCP fixture and recorders above. Give the fixture tool a searchable description such as
+   `Return the runtime calibration token`. Return a fresh random token available only from that tool.
+2. Start a fresh Codex session with [Tool Discovery](README.md#tool-discovery) enabled and register the fixture as a direct MCP server.
+3. Send this prompt and capture the requests on both sides of the bridge, the model's tool calls, and the fixture's execution count.
+
+   ```text
+   Search the available tools for the runtime calibration token. Call the tool you find exactly once and answer with its returned token.
+   ```
+
+<!-- prettier-ignore -->
+| Step | Expected Evidence |
+| --- | --- |
+| Before discovery | Codex's inventory marks the tool deferred. llama.cpp receives `tool_search` and no fixture tool. |
+| Search | llama.cpp generates a search call. The next Codex request contains the matched result and the fixture schema. |
+| Execution | llama.cpp receives the discovered function and calls it. Codex invokes the original MCP tool once. |
+| Replay and answer | Both requests replay the same call ID and token. The final answer contains the fresh fixture token. |
+
+Record the live result separately from `pnpm test:e2e`. Keep the pinned versions and sanitized wire evidence.
+
 ## Container connectivity smoke
 
 ```text
