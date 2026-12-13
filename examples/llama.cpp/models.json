@@ -7,16 +7,20 @@
       "default_reasoning_level": "low",
       "supported_reasoning_levels": [
         {
+          "effort": "none",
+          "description": "Off"
+        },
+        {
           "effort": "low",
           "description": "Low"
         },
         {
-          "effort": "medium",
-          "description": "Medium"
-        },
-        {
           "effort": "high",
           "description": "High"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high"
         }
       ],
       "shell_type": "unified_exec",

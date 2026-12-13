@@ -86,6 +86,7 @@ The profile loads the backend’s model catalog and defaults to Qwen4.
 
 ```toml
 model = "ggml-org/Qwen4-35B-A3B-GGUF:Q8_0"
+model_reasoning_effort = "low"
 model_provider = "llama_cpp_bridge"
 model_catalog_json = "local-inference/llama.cpp/models.json"
 web_search = "live"
@@ -102,6 +103,8 @@ required = true
 ```
 
 Start Codex with the profile. To switch models, use `/model` or pass a model ID with `--model`. Add any new model to both the router preset and the catalog.
+
+Qwen4 offers `low`, `high`, and `xhigh` reasoning. Select `none` to turn thinking off.
 
 ```sh
 codex --profile llama-cpp

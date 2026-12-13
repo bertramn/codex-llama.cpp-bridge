@@ -162,7 +162,11 @@ describe('native Responses bridge', () => {
       expect(JSON.parse(await import('node:fs/promises').then(({ readFile }) => readFile(join(dir, 'models.json'), 'utf8')))).toMatchObject(
         {
           models: [
-            { slug: 'ggml-org/Qwen4-35B-A3B-GGUF:Q8_0', context_window: 200_192 },
+            {
+              slug: 'ggml-org/Qwen4-35B-A3B-GGUF:Q8_0',
+              context_window: 200_192,
+              supported_reasoning_levels: [{ effort: 'none' }, { effort: 'low' }, { effort: 'high' }, { effort: 'xhigh' }],
+            },
             { slug: 'google/gemma-4-E2B-it-qat-q4_0-gguf:Q4_0', context_window: 90_112 },
             { slug: 'google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0', context_window: 200_192 },
           ],
